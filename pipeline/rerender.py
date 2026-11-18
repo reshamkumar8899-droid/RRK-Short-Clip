@@ -1,0 +1,320 @@
+"""Rerender an existing clip with different framing, without touching the LLM.
+
+`clip` picks moments with Gemini and writes a sidecar. `rerender` takes that
+sidecar, rebuilds the same window from the same source with a new layout or
+split ratio, and writes a NEW file next to the original (`...-v2.mp4`).
+
+Three rules make it safe:
+
+- the original file is never overwritten, only a new version is added;
+- only channels still in `allowed_sources` may be rerendered, same gate as clip;
+- nothing network-shaped runs: no moment picking, no new hook, no metadata call.
+  The cached transcript is reused, and the hook/credit/description are copied
+  from the original sidecar.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+from . import captions, sources
+from .util import log, warn
+
+# A sidecar without these cannot be rerendered: guessing any of them would either
+# crop the wrong person or re-upload someone else's video unattributed.
+REQUIRED_FIELDS = {
+    "source": "the source video path",
+    "start": "where the clip starts in the source",
+    "duration": "how long the clip is",
+    "channel": "the streamer, so the allow-list can be re-checked",
+    "layout": "crop / pad / split",
+    "facecam": "the webcam box (may be empty for crop/pad)",
+    "split_ratio": "the creator/game pane split",
+    "hook": "the hook text",
+    "credit": "the credit line",
+}
+
+
+class RerenderError(RuntimeError):
+    """Something about the request or the sidecar makes a safe rerender impossible."""
+
+
+def _known_videos(cfg, out_dir: Path) -> list[Path]:
+    """Every clip we know about: in `out/` and in every queue status folder.
+
+    Clips move to `queue/pending/` as soon as they are rendered, so a rerender must
+    look in both places or it would not find the clip it was asked to rebuild.
+    """
+    found = [p for p in out_dir.glob("*.mp4") if p.is_file()]
+    root = cfg.dir("paths.queue", "queue")
+    for status in ("pending", "approved", "rejected", "uploaded", "superseded"):
+        folder = root / status
+        if folder.is_dir():
+            found.extend(p for p in folder.glob("*.mp4") if p.is_file())
+    return found
+
+
+def find_clip(cfg, out_dir: Path, clip_id: str) -> tuple[Path, Path]:
+    """Resolve a clip id to (sidecar, video).
+
+    `clip_id` is a file name stem, a unique prefix, or any unambiguous fragment.
+    Ambiguous and missing ids are errors that list the candidates, because silently
+    picking one of several clips is how the wrong video gets published.
+    """
+    wanted = str(clip_id or "").strip()
+    if not wanted:
+        raise RerenderError("no clip id given - pass a clip file name stem, e.g. run.py rerender 20261118-234802-demo-6min-clip1")
+    for suffix in (".mp4", ".json"):
+        if wanted.lower().endswith(suffix):
+            wanted = wanted[: -len(suffix)]
+            break
+
+    videos = sorted(_known_videos(cfg, out_dir))
+    if not videos:
+        raise RerenderError(f"no clips found in {out_dir} or the queue - run `run.py clip` first")
+
+    stems = [p.stem for p in videos]
+    if wanted in stems:
+        matches = [wanted]
+    else:
+        matches = [stem for stem in stems if wanted in stem]
+
+    if not matches:
+        available = "\n".join(f"  {stem}" for stem in stems[-12:])
+        raise RerenderError(f"no clip matches '{clip_id}'. Available:\n{available}")
+    if len(matches) > 1:
+        listed = "\n".join(f"  {stem}" for stem in matches)
+        raise RerenderError(
+            f"'{clip_id}' is ambiguous - it matches {len(matches)} clips. "
+            f"Use a longer prefix or the full stem:\n{listed}"
+        )
+
+    stem = matches[0]
+    video = next(p for p in videos if p.stem == stem)
+    sidecar = video.with_suffix(".json")
+    if not sidecar.exists():
+        raise RerenderError(
+            f"{video.name} has no sidecar ({sidecar.name}), so there is nothing to rerender from. "
+            "It was probably made before sidecars carried the rerender fields; run `run.py clip` again."
+        )
+    return sidecar, video
+
+
+def load_sidecar(path: Path) -> dict:
+    """Read a sidecar and refuse it when a rerender field is missing."""
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise RerenderError(f"could not read {path.name}: {exc}") from None
+    if not isinstance(meta, dict):
+        raise RerenderError(f"{path.name} is not a JSON object")
+
+    missing = [name for name in REQUIRED_FIELDS if name not in meta]
+    if missing:
+        lines = "\n".join(f"  {name:12s} - {REQUIRED_FIELDS[name]}" for name in missing)
+        raise RerenderError(
+            f"{path.name} is missing {len(missing)} field(s) needed to rerender it:\n{lines}\n"
+            "It was made before these were recorded, so it cannot be rebuilt safely. "
+            "Run `run.py clip` again to produce a sidecar that can be rerendered."
+        )
+    return meta
+
+
+def versioned_path(video: Path, cfg=None) -> Path:
+    """`X.mp4` -> `X-v2.mp4`, then `-v3`, ... Never returns an existing path.
+
+    When `cfg` is given the queue is searched as well, so a version number that is
+    already sitting in `queue/superseded/` is not reused.
+    """
+    taken = set()
+    for number in range(2, 200):
+        candidate = video.with_name(f"{video.stem}-v{number}{video.suffix}")
+        if not candidate.exists() and not candidate.with_suffix(".json").exists():
+            if cfg is None:
+                return candidate
+            taken.add(candidate.name)
+            if not any(p.name == candidate.name for p in _known_videos(cfg, video.parent)):
+                return candidate
+    raise RerenderError("could not find a free version number for this clip")
+
+
+def _changes(before: dict, after: dict) -> dict:
+    """Only the fields that actually differ, so the sidecar says what was redone."""
+    out = {}
+    for key in ("layout", "facecam", "split_ratio", "hook", "captions"):
+        if before.get(key) != after.get(key):
+            out[key] = {"from": before.get(key), "to": after.get(key)}
+    return out
+
+
+def rerender(
+    cfg,
+    clip_id: str,
+    facecam: str | None = None,
+    split_ratio: float | None = None,
+    no_hook: bool = False,
+    captions_on: bool | None = None,
+) -> dict:
+    """Rebuild one clip with new framing. Returns the new sidecar dict."""
+    from . import clip as clipmod
+
+    out_dir = cfg.dir("paths.out", "out")
+    sidecar, video = find_clip(cfg, out_dir, clip_id)
+    meta = load_sidecar(sidecar)
+    log(f"rerendering {video.name}")
+
+    source = Path(str(meta["source"]))
+    if not source.exists():
+        raise FileNotFoundError(
+            f"the source video is gone: {source}\n"
+            "The sidecar points at it, so it must stay where it is to rerender."
+        )
+
+    # Same gate as `clip`: no allow-list entry, no rerender.
+    allowed = sources.resolve(cfg, str(meta["channel"]))
+    log(f"source allowed: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+
+    info = clipmod.probe(source)
+    if info["duration"] <= 0:
+        raise RerenderError(f"could not read the duration of {source}")
+
+    start = float(meta["start"])
+    length = float(meta["duration"])
+    if length <= 0:
+        raise RerenderError(f"{sidecar.name} has a non-positive duration ({length})")
+    if start < 0 or start + length > info["duration"] + 0.5:
+        raise RerenderError(
+            f"{sidecar.name} claims {start:.1f}s +{length:.1f}s, which is outside "
+            f"{source.name} ({info['duration']:.1f}s)"
+        )
+
+    # ---- layout: started from the sidecar, then the flags override it
+    layout = str(meta["layout"])
+    box_text = str(meta["facecam"] or "")
+    if facecam is not None:
+        box_text = str(facecam).strip()
+    ratio = float(meta["split_ratio"]) if split_ratio is None else float(split_ratio)
+    if not 0.25 <= ratio <= 0.75:
+        raise RerenderError("split_ratio must be between 0.25 and 0.75 (0.4 = 40% creator pane)")
+
+    box: tuple[int, int, int, int] | None = None
+    if box_text:
+        box = clipmod.parse_facecam(box_text, info["width"], info["height"])
+        if box is None:
+            raise RerenderError(
+                f"facecam box '{box_text}' is not usable for a "
+                f"{info['width']}x{info['height']} source - it must be x:y:w:h inside the frame"
+            )
+        box = clipmod.expand_box(box, info["width"], info["height"], float(cfg("facecam_margin", 0.10)))
+
+    if layout == "split" and box is None:
+        raise RerenderError(
+            f"{sidecar.name} says layout=split but records no facecam box. "
+            "Pass --facecam x:y:w:h, or rerender with a layout that needs no box."
+        )
+    if layout != "split" and box is not None and facecam is not None:
+        # A box only means something for a split, so honour the flag by switching.
+        log(f"layout: {layout} -> split (a facecam box was given)")
+        layout = "split"
+
+    # ---- captions: keep the original choice unless --captions says otherwise
+    do_captions = bool(meta["captions"]) if captions_on is None else bool(captions_on)
+    hook = "" if no_hook else str(meta["hook"] or "")
+    credit_text = str(meta["credit"] or allowed.credit or "").strip()
+    bottom_text = str(meta.get("bottom") or "")
+    bottom_path = Path(bottom_text) if bottom_text else None
+    if bottom_path and not bottom_path.exists():
+        warn(f"the recorded --bottom video is gone ({bottom_path}); rendering without it")
+        bottom_path = None
+    if bottom_path and layout != "split":
+        warn("the recorded --bottom pane needs layout=split; rendering without it")
+        bottom_path = None
+
+    # ---- transcript: cached only. No transcription, no moments, no Gemini.
+    cache_dir = cfg.dir("paths.work", "work") / "cache"
+    cache_path = clipmod.transcript_cache_path(source, cache_dir)
+    transcript = clipmod.load_transcript(cache_path)
+    if transcript is None:
+        warn(
+            f"no cached transcript at {cache_path.name}, so captions cannot be rebuilt "
+            "(run `run.py clip` once on this source to create the cache). "
+            "The hook and credit are still burned in."
+        )
+        transcript = []
+
+    words = clipmod.slice_words(transcript, start, length) if transcript else []
+
+    w = int(cfg("video.width", 1080))
+    h = int(cfg("video.height", 1920))
+    fps = int(cfg("video.fps", 30))
+    chain = clipmod.layout_filter(layout, w, h, fps, box, ratio, 1 if bottom_path else None)
+    seam = float(clipmod.split_heights(h, ratio)[0]) if layout == "split" else None
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    work = cfg.dir("paths.work", "work") / f"{stamp}-rerender-{video.stem[:40]}"
+    work.mkdir(parents=True, exist_ok=True)
+
+    subs = None
+    if words or hook or credit_text:
+        subs = captions.build_ass(
+            words if do_captions else [],
+            work / "subs.ass",
+            cfg,
+            seam,
+            hook=hook,
+            credit=credit_text,
+            duration=length,
+        )
+
+    out = versioned_path(video, cfg)
+    clipmod.render_clip(
+        source=source,
+        out=out,
+        start=start,
+        length=length,
+        chain=chain,
+        cwd=work,
+        subs=subs,
+        bottom=bottom_path,
+        has_audio=info["has_audio"],
+    )
+
+    after = {
+        "layout": layout,
+        "facecam": f"{box[0]}:{box[1]}:{box[2]}:{box[3]}" if box else "",
+        "split_ratio": ratio,
+        "hook": hook,
+        "captions": do_captions,
+    }
+    new_meta = dict(meta)
+    new_meta.update(after)
+    new_meta.update(
+        {
+            "file": str(out),
+            "version": int(meta.get("version") or 1) + 1,
+            "rerendered_from": str(video),
+            "rerendered_at": datetime.now().isoformat(timespec="seconds"),
+            "changes": _changes(meta, after),
+            # The description is copied, not regenerated: rerender never calls the LLM.
+            "metadata_reused": True,
+        }
+    )
+    out.with_suffix(".json").write_text(
+        json.dumps(new_meta, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    log(f"rerendered -> {out.name}")
+
+    # The new version becomes pending, and the version it replaces is retired so
+    # two versions of one clip can never both be approved.
+    from . import queue as queuemod
+
+    queued = queuemod.enqueue(cfg, out, new_meta, supersedes=video.stem)
+    queuemod.supersede(cfg, video.stem, out.stem)
+    # The clip now lives in the queue, so report where it actually is.
+    new_meta["file"] = str(queued)
+
+    shutil.rmtree(work, ignore_errors=True)
+    return new_meta

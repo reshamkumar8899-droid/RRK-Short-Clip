@@ -1,0 +1,1753 @@
+"""Clip mode: long video in, vertical Shorts out.
+
+Finds loud/active moments in a source file, cuts them to 20-60s, reframes to
+1080x1920 (crop, blurred pad, or split-screen with a webcam box), adds captions
+from the actual speech when faster-whisper is installed, and writes the same
+.json sidecar the rest of the pipeline already understands.
+
+Only local files, and only channels listed in `allowed_sources`: downloading and
+reposting someone else's stream is exactly what earns the copyright strikes those
+"clipping" reels never mention.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+from . import captions, llm, queue, sources, upload as uploadmod
+from .util import ffmpeg, ffprobe_duration, log, slugify, warn
+
+DEFAULT_TARGET = 30.0
+LAYOUTS = ("crop", "pad", "split")
+
+
+# --------------------------------------------------------------------- clip window
+
+
+def fit_window(start: float, target: float, duration: float, min_len: float, max_len: float) -> tuple[float, float]:
+    """A (start, length) pair that always obeys 20-60s and stays inside the file."""
+    if duration < min_len:
+        raise ValueError(
+            f"the source is {duration:.1f}s long but the minimum clip is {min_len:.0f}s - "
+            "there is nothing long enough to cut; use a longer video or lower --min-len"
+        )
+    length = min(max(min_len, min(target, max_len)), duration)
+    latest = max(0.0, duration - length)
+    start = max(0.0, min(float(start), latest))
+    return round(start, 3), round(length, 3)
+
+
+# --------------------------------------------------------------------------- probe
+
+
+def probe(path: Path) -> dict:
+    """Width, height, duration and whether the file has audio."""
+    p = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"ffprobe failed on {path}: {(p.stderr or '')[-400:]}")
+    data = json.loads(p.stdout or "{}")
+    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
+    has_audio = any(s.get("codec_type") == "audio" for s in data.get("streams", []))
+    duration = float(data.get("format", {}).get("duration") or 0.0)
+    return {
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "duration": duration or ffprobe_duration(path),
+        "has_audio": has_audio,
+    }
+
+
+# ------------------------------------------------------------------- loudness scan
+
+
+def loudness_series(path: Path, step: float = 0.5) -> list[tuple[float, float]]:
+    """(time, RMS dBFS) every `step` seconds. Empty list when there is no audio."""
+    samples = max(400, int(8000 * step))
+    p = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-af",
+            f"aresample=8000,asetnsamples=n={samples},"
+            "astats=metadata=1:reset=1,"
+            "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if p.returncode != 0:
+        return []
+
+    series: list[tuple[float, float]] = []
+    when = 0.0
+    for line in (p.stdout or "").splitlines():
+        line = line.strip()
+        if "pts_time:" in line:
+            try:
+                when = float(line.rsplit("pts_time:", 1)[1].split()[0])
+            except (ValueError, IndexError):
+                pass
+        elif "RMS_level=" in line:
+            raw = line.rsplit("RMS_level=", 1)[1].strip()
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if value != value or value < -90:  # NaN or pure silence
+                value = -90.0
+            series.append((when, value))
+    return series
+
+
+def _window_scores(series: list[tuple[float, float]], window: float) -> list[float]:
+    values = [v for _, v in series]
+    n = len(values)
+    if not n:
+        return []
+    step = series[1][0] - series[0][0] if n > 1 else 0.5
+    step = step if step > 0 else 0.5
+    span = max(1, int(round(window / step)))
+    cum = [0.0]
+    for v in values:
+        cum.append(cum[-1] + v)
+    scores: list[float] = []
+    for i in range(n):
+        lo = max(0, i - span // 2)
+        hi = min(n, lo + span)
+        lo = max(0, hi - span)
+        scores.append((cum[hi] - cum[lo]) / max(1, hi - lo))
+    return scores
+
+
+def pick_starts(
+    series: list[tuple[float, float]],
+    duration: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+) -> list[float]:
+    """Start times for `count` clips, loudest first, never overlapping."""
+    target = min(max(DEFAULT_TARGET, min_len), max_len)
+    target = min(target, max(1.0, duration))
+    if duration <= 0 or count <= 0:
+        return []
+
+    starts: list[float] = []
+    if series:
+        window = max(6.0, target / 2)
+        scores = _window_scores(series, window)
+        step = series[1][0] - series[0][0] if len(series) > 1 else 0.5
+        step = step if step > 0 else 0.5
+        order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+        for index in order:
+            start = index * step - target / 2
+            start = max(0.0, min(start, max(0.0, duration - target)))
+            if any(abs(start - other) < target * 0.9 for other in starts):
+                continue
+            starts.append(start)
+            if len(starts) >= count:
+                break
+
+    # Not enough distinct peaks (quiet video, no audio): spread the rest evenly.
+    while len(starts) < count:
+        slot = len(starts)
+        start = max(0.0, min(slot * target + target * 0.5, duration - target))
+        if any(abs(start - other) < 1.0 for other in starts):
+            start = max(0.0, min(duration - target, start + target))
+        if any(abs(start - other) < 1.0 for other in starts):
+            break
+        starts.append(start)
+
+    return sorted(round(s, 2) for s in starts)
+
+
+# ------------------------------------------------------------------------ layouts
+
+
+def parse_facecam(box: str, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """'x:y:w:h' in source pixels, clamped to the frame."""
+    if not box:
+        return None
+    parts = [p.strip() for p in str(box).replace(",", ":").split(":")]
+    if len(parts) != 4:
+        raise ValueError("--facecam must look like x:y:w:h, e.g. 40:900:400:400")
+    try:
+        x, y, w, h = (int(float(p)) for p in parts)
+    except ValueError:
+        raise ValueError("--facecam values must be numbers: x:y:w:h") from None
+    if w <= 0 or h <= 0:
+        raise ValueError("--facecam width and height must be positive")
+    # Clamp the box *size* first, then its position, so a slightly wrong box
+    # becomes a smaller usable one instead of a 1-pixel strip.
+    w = min(w, width)
+    h = min(h, height)
+    x = max(0, min(x, width - w))
+    y = max(0, min(y, height - h))
+    return x, y, w, h
+
+
+def expand_box(
+    box: tuple[int, int, int, int], width: int, height: int, margin: float = 0.10
+) -> tuple[int, int, int, int]:
+    """Grow the webcam box a little so the top of a head is never clipped."""
+    x, y, w, h = box
+    dx, dy = int(round(w * margin)), int(round(h * margin))
+    x0, y0 = max(0, x - dx), max(0, y - dy)
+    x1, y1 = min(width, x + w + dx), min(height, y + h + dy)
+    return x0, y0, max(1, x1 - x0), max(1, y1 - y0)
+
+
+def split_heights(h: int, ratio: float) -> tuple[int, int]:
+    """Top (creator) and bottom (game) pane heights, both even for libx264."""
+    ratio = min(0.75, max(0.25, float(ratio)))
+    cam_h = int(round(h * ratio))
+    cam_h -= cam_h % 2
+    main_h = h - cam_h
+    main_h -= main_h % 2
+    return cam_h, main_h
+
+
+def layout_filter(
+    layout: str,
+    w: int,
+    h: int,
+    fps: int,
+    facecam: tuple[int, int, int, int] | None,
+    ratio: float = 0.45,
+    bottom_input: int | None = None,
+) -> str:
+    """Filter chain that turns any source frame into a 1080x1920 stream labelled [vout].
+
+    `bottom_input` replaces the gameplay pane with another input (a looping b-roll
+    file) for talking-only videos. Its audio is never mapped, so the clip keeps the
+    original voice.
+    """
+    if layout == "split":
+        if not facecam:
+            raise ValueError(
+                "--layout split needs a facecam box: pass --facecam x:y:w:h or add "
+                'facecam to allowed_sources[<channel>] in config.json'
+            )
+        x, y, cw, ch = facecam
+        cam_h, main_h = split_heights(h, ratio)
+        if bottom_input is None:
+            head, cam_src, main_src = "[0:v]split=2[main][cam];", "[cam]", "[main]"
+        else:
+            head, cam_src, main_src = "", "[0:v]", f"[{bottom_input}:v]"
+        return (
+            f"{head}"
+            f"{cam_src}crop={cw}:{ch}:{x}:{y},"
+            f"scale={w}:{cam_h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{cam_h}[cams];"
+            f"{main_src}scale={w}:{main_h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{main_h},setsar=1,fps={fps}[ms];"
+            f"[cams][ms]vstack=inputs=2,setsar=1,fps={fps}[vout]"
+        )
+    if layout == "pad":
+        return (
+            f"[0:v]split=2[bg][fg];"
+            f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},boxblur=24:2[bgb];"
+            f"[fg]scale={w}:-2[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={fps}[vout]"
+        )
+    return (
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+        f"crop={w}:{h},setsar=1,fps={fps}[vout]"
+    )
+
+
+# --------------------------------------------------------------- facecam detection
+
+
+def _gray_frames(path: Path, width: int, height: int, count: int = 6, target_width: int = 320):
+    """Evenly spaced small grayscale frames, or None when numpy is unavailable."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    tw = max(16, min(target_width, width))
+    th = int(round(height * tw / width))
+    th = max(2, th - th % 2)
+    duration = ffprobe_duration(path)
+    if duration <= 0:
+        return None
+    frames = []
+    for i in range(count):
+        t = duration * (i + 0.5) / count
+        p = subprocess.run(
+            [
+                "ffmpeg", "-v", "error",
+                "-ss", f"{t:.2f}",
+                "-i", str(path),
+                "-frames:v", "1",
+                "-vf", f"scale={tw}:{th},format=gray",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ],
+            capture_output=True,
+        )
+        if p.returncode != 0:
+            continue
+        buf = np.frombuffer(p.stdout, dtype=np.uint8)
+        if buf.size != tw * th:
+            continue
+        frames.append(buf.reshape(th, tw).astype(np.float32))
+    return frames or None
+
+
+def _edges(frame):
+    """Cheap gradient magnitude; no OpenCV needed."""
+    import numpy as np
+
+    gx = np.abs(np.diff(frame, axis=1, prepend=frame[:, :1]))
+    gy = np.abs(np.diff(frame, axis=0, prepend=frame[:1, :]))
+    return gx + gy
+
+
+def persistent_edges(frames):
+    """Edges that exist in *every* sampled frame - an overlay border, not moving game."""
+    import numpy as np
+
+    return np.stack([_edges(f) for f in frames]).min(axis=0)
+
+
+# Auto-detect acceptance bar. Deliberately conservative: a wrong box crops the
+# face out of the clip, while refusing costs one --facecam flag.
+MIN_SCORE = 2.0  # border vs the frame's typical edge
+MIN_PEAK = 1.5  # border vs the pixels immediately either side of it
+MIN_MARGIN = 1.2  # best corner vs the runner-up corner
+
+
+def accept_candidate(score: float, peak: float, runner_up: float) -> bool:
+    """Strong border, crisp line, clear winner - or no guess at all."""
+    return (
+        score >= MIN_SCORE
+        and peak >= MIN_PEAK
+        and score >= MIN_MARGIN * max(0.0, runner_up)
+    )
+
+
+def _slice(arr, axis: int, fixed: int, lo: int, hi: int, shift: int = 0):
+    """One row/column of `arr`, or zeros when the offset leaves the frame."""
+    import numpy as np
+
+    at = fixed + shift
+    limit = arr.shape[axis]
+    if at < 0 or at >= limit:
+        return np.zeros(1, dtype=np.float32)
+    return arr[lo:hi, at] if axis == 1 else arr[at, lo:hi]
+
+
+def score_facecam(persistent) -> dict:
+    """Best corner rectangle whose two inner edges persist across every frame.
+
+    Two signals per candidate:
+      score - how much stronger the border is than the frame's typical edge
+      peak  - how much stronger the border is than the pixels either side of it.
+              A real overlay is a crisp line; a busy scene has edges everywhere.
+    """
+    h, w = persistent.shape
+    baseline = float(persistent.mean()) + 1e-6
+    per_corner: dict[str, dict] = {}
+
+    for corner in ("tl", "tr", "bl", "br"):
+        for wf in (0.20, 0.25, 0.30, 0.35, 0.40):
+            bw = int(round(w * wf))
+            for aspect in (0.75, 1.0, 1.33):
+                bh = int(round(bw / aspect))
+                if bw < 8 or bh < 8 or bh > h * 0.75 or bw > w * 0.6:
+                    continue
+                x0 = 0 if corner[1] == "l" else w - bw
+                y0 = 0 if corner[0] == "t" else h - bh
+                inner_x = x0 + bw - 1 if corner[1] == "l" else x0
+                inner_y = y0 + bh - 1 if corner[0] == "t" else y0
+
+                # inward is +1 when the box sits on the left/top edge
+                dx = 3 if corner[1] == "l" else -3
+                dy = 3 if corner[0] == "t" else -3
+
+                vertical = float(_slice(persistent, 1, inner_x, y0, y0 + bh).mean())
+                horizontal = float(_slice(persistent, 0, inner_y, x0, x0 + bw).mean())
+
+                v_side = max(
+                    float(_slice(persistent, 1, inner_x, y0, y0 + bh, dx).mean()),
+                    float(_slice(persistent, 1, inner_x, y0, y0 + bh, -dx).mean()),
+                )
+                h_side = max(
+                    float(_slice(persistent, 0, inner_y, x0, x0 + bw, dy).mean()),
+                    float(_slice(persistent, 0, inner_y, x0, x0 + bw, -dy).mean()),
+                )
+
+                peak = min(vertical / (v_side + 1e-6), horizontal / (h_side + 1e-6))
+                score = ((vertical + horizontal) / 2) / baseline
+                if corner not in per_corner or score > per_corner[corner]["score"]:
+                    per_corner[corner] = {
+                        "corner": corner,
+                        "score": score,
+                        "peak": peak,
+                        "box": (x0, y0, bw, bh),
+                    }
+
+    if not per_corner:
+        return {"corner": "", "score": 0.0, "peak": 0.0, "box": None, "runner_up": 0.0}
+    ranked = sorted(per_corner.values(), key=lambda item: item["score"], reverse=True)
+    best = dict(ranked[0])
+    best["runner_up"] = ranked[1]["score"] if len(ranked) > 1 else 0.0
+    return best
+
+
+def _draw_preview(source: Path, preview: Path, box: tuple[int, int, int, int] | None, accepted: bool) -> None:
+    """One frame with the rectangle drawn on it, so a guess is never invisible."""
+    preview.parent.mkdir(parents=True, exist_ok=True)
+    chain = []
+    if box:
+        x, y, bw, bh = box
+        colour = "lime" if accepted else "red"
+        chain.append(f"drawbox=x={x}:y={y}:w={bw}:h={bh}:color={colour}@0.95:t=6")
+    chain.append("scale=540:-2")
+    try:
+        ffmpeg(
+            [
+                "-ss", "0.5",
+                "-i", str(source),
+                "-frames:v", "1",
+                "-vf", ",".join(chain),
+                str(preview),
+            ]
+        )
+    except Exception:  # noqa: BLE001 - a missing preview must not stop the render
+        pass
+
+
+def detect_facecam(source: Path, width: int, height: int, preview: Path, margin: float = 0.10) -> dict:
+    """Best-effort corner webcam box. Always writes `preview` so the guess is checkable."""
+    result = {
+        "box": None,
+        "score": 0.0,
+        "peak": 0.0,
+        "accepted": False,
+        "corner": "",
+        "preview": preview,
+        "reason": "",
+    }
+    frames = _gray_frames(source, width, height)
+    if not frames:
+        result["reason"] = "needs numpy (it ships with faster-whisper)"
+        _draw_preview(source, preview, None, False)
+        return result
+
+    best = score_facecam(persistent_edges(frames))
+    small = best.get("box")
+    score = float(best.get("score") or 0.0)
+    peak = float(best.get("peak") or 0.0)
+    runner_up = float(best.get("runner_up") or 0.0)
+    accepted = bool(small and accept_candidate(score, peak, runner_up))
+
+    if small:
+        scale_x = width / max(1, frames[0].shape[1])
+        scale_y = height / max(1, frames[0].shape[0])
+        sx, sy, sw, sh = small
+        box = (
+            int(round(sx * scale_x)),
+            int(round(sy * scale_y)),
+            int(round(sw * scale_x)),
+            int(round(sh * scale_y)),
+        )
+        box = expand_box(box, width, height, margin)
+    else:
+        box = None
+
+    result.update(
+        {
+            "box": box if accepted else None,
+            "candidate": box,
+            "score": score,
+            "peak": peak,
+            "accepted": accepted,
+            "corner": best.get("corner", ""),
+        }
+    )
+    _draw_preview(source, preview, box, accepted)
+    return result
+
+
+# ---------------------------------------------------------------------- captions
+
+
+def _read_wav(path: Path):
+    """Mono float32 samples from the 16 kHz PCM wav we just extracted.
+
+    faster-whisper decodes files through PyAV, and its `metadata_errors=` kwarg
+    is not accepted by every PyAV release (19.0.2 rejects it). Reading our own
+    wav with the stdlib keeps captions working regardless of the PyAV version.
+    """
+    try:
+        import wave
+
+        import numpy as np
+    except ImportError:
+        return None
+    try:
+        with wave.open(str(path), "rb") as handle:
+            if handle.getnchannels() != 1 or handle.getsampwidth() != 2:
+                return None
+            frames = handle.readframes(handle.getnframes())
+        data = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+        return data if data.size else None
+    except Exception:  # noqa: BLE001 - fall back to letting whisper open the path
+        return None
+
+
+WHISPER_MODEL = "base"
+PROBE_WAV = Path(__file__).resolve().parent / "data" / "probe-16k.wav"
+
+_MODEL = None
+
+
+def _whisper(local_files_only: bool = False):
+    """Load (and cache) the whisper model. `local_files_only` blocks downloads."""
+    global _MODEL
+    if _MODEL is None:
+        from faster_whisper import WhisperModel
+
+        _MODEL = WhisperModel(
+            WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+            local_files_only=local_files_only,
+        )
+    return _MODEL
+
+
+def model_cached() -> bool:
+    """True when the whisper model is already on disk (so doctor need not download)."""
+    root = Path.home() / ".cache" / "huggingface" / "hub"
+    if not root.exists():
+        return False
+    return any(root.glob(f"models--*faster-whisper-{WHISPER_MODEL}*"))
+
+
+def transcribe(media: Path, local_files_only: bool = False) -> list[dict] | None:
+    """Word timings from speech, or None when faster-whisper is not installed."""
+    try:
+        model = _whisper(local_files_only=local_files_only)
+    except ImportError:
+        return None
+    samples = _read_wav(media)
+    segments, _ = model.transcribe(
+        samples if samples is not None else str(media),
+        word_timestamps=True,
+        vad_filter=True,
+        beam_size=1,
+    )
+    words: list[dict] = []
+    for segment in segments:
+        for word in segment.words or []:
+            text = (word.word or "").strip()
+            if text:
+                words.append({"word": text, "start": float(word.start), "end": float(word.end)})
+    return words
+
+
+def transcription_probe(wav: Path | None = None, local_files_only: bool = False) -> tuple[bool, str]:
+    """Actually transcribe a short spoken wav.
+
+    `doctor` used to only check that the package imports, which stayed green while
+    every real transcription failed inside PyAV. This runs the whole path (decode,
+    model, word timings) and returns the exception text when it breaks.
+    """
+    wav = Path(wav) if wav else PROBE_WAV
+    try:
+        from faster_whisper import WhisperModel  # noqa: F401
+    except ImportError:
+        return False, "faster-whisper is not installed (pip install faster-whisper)"
+    if not wav.exists():
+        return False, f"the test wav is missing: {wav}"
+    try:
+        model = _whisper(local_files_only=local_files_only)
+        samples = _read_wav(wav)
+        segments, _ = model.transcribe(
+            samples if samples is not None else str(wav),
+            word_timestamps=True,
+            vad_filter=False,
+            beam_size=1,
+        )
+        words = [w.word.strip() for s in segments for w in (s.words or []) if w.word.strip()]
+    except Exception as exc:  # noqa: BLE001 - the message *is* the diagnosis
+        return False, f"{type(exc).__name__}: {exc}"
+    if not words:
+        return False, "the model ran but found no words in the test wav"
+    return True, f"{len(words)} words: {' '.join(words)[:70]}"
+
+
+# ----------------------------------------------------------- sentence boundaries
+
+SNAP_MAX_SHIFT = 8.0  # never move the start further than this to find a sentence
+SNAP_PAD = 10.0  # transcribe this much either side of the start when snapping
+SENTENCE_END = (".", "!", "?", "…")
+
+
+def sentence_starts(words: list[dict]) -> list[float]:
+    """Source times where a sentence begins: the first word and after . ! ?"""
+    starts: list[float] = []
+    previous = ""
+    for word in words:
+        text = str(word.get("word", "")).strip()
+        if not text:
+            continue
+        if not starts or previous.rstrip("\"')]").endswith(SENTENCE_END):
+            starts.append(round(float(word["start"]), 3))
+        previous = text
+    return starts
+
+
+def snap_to_sentence(
+    start: float,
+    words: list[dict],
+    duration: float,
+    min_len: float,
+    max_shift: float = SNAP_MAX_SHIFT,
+) -> tuple[float, bool]:
+    """Nearest usable sentence start to `start`, or (start, False).
+
+    A boundary is only usable when a full `min_len` clip still fits after it, so
+    snapping can never produce a clip shorter than the minimum.
+    """
+    usable = [b for b in sentence_starts(words) if 0.0 <= b <= duration - min_len]
+    if not usable:
+        return float(start), False
+    best = min(usable, key=lambda b: abs(b - start))
+    if abs(best - start) > max_shift:
+        return float(start), False
+    return float(best), True
+
+
+def _padded_words(
+    source: Path, work: Path, index: int, start: float, duration: float
+) -> list[dict] | None:
+    """Words around `start` in source time, so the nearest sentence start is visible.
+
+    None means faster-whisper is not installed (as opposed to [] = no speech).
+    """
+    pad_start = max(0.0, start - SNAP_PAD)
+    pad_end = min(duration, start + SNAP_PAD)
+    if pad_end - pad_start < 1.0:
+        return []
+    audio = work / f"snap_{index:02d}.wav"
+    _extract_audio(source, pad_start, pad_end - pad_start, audio)
+    words = transcribe(audio)
+    if words is None:
+        return None
+    for word in words:
+        word["start"] = round(float(word["start"]) + pad_start, 3)
+        word["end"] = round(float(word["end"]) + pad_start, 3)
+    return words
+
+
+# ---------------------------------------------------------------------------- hook
+
+HOOK_WORDS = 5
+
+# Words that carry no claim, so a hook may use them without them being spoken.
+STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "if", "to", "of", "in", "on", "for", "with",
+    "is", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that",
+    "these", "those", "you", "your", "yours", "i", "my", "me", "we", "our", "us",
+    "they", "their", "them", "he", "she", "his", "her", "not", "no", "yes", "do",
+    "does", "did", "can", "could", "will", "would", "should", "just", "so", "then",
+    "than", "as", "at", "by", "from", "up", "out", "about", "what", "why", "how",
+    "when", "who", "which", "more", "most", "very", "really", "all", "every", "here",
+    "there", "get", "got", "make", "makes", "made", "one", "two", "three", "s",
+}
+
+
+# "Wait ten minutes" and "wait 10 minutes" are the same claim, so numbers are
+# compared in one form. Whisper writes digits, the LLM usually writes words.
+NUMBER_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20", "thirty": "30", "forty": "40",
+    "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90",
+    "hundred": "100", "thousand": "1000",
+}
+
+# Endings that turn a word into an inflection of itself. "buy" + "ing" = "buying"
+# is the same claim; "buy" + "er" would not be, so only real inflections count.
+INFLECTIONS = ("s", "es", "ed", "d", "ing", "ly", "er", "est", "ies", "ied")
+
+
+def _tokens(text: str) -> list[str]:
+    out = []
+    for token in str(text).split():
+        clean = re.sub(r"[^\w']", "", token.lower()).strip("'")
+        out.append(NUMBER_WORDS.get(clean, clean))
+    return out
+
+
+def _same_word(a: str, b: str) -> bool:
+    """True when one word is the other plus an inflection, e.g. buy/buying."""
+    if a == b:
+        return True
+    if len(a) < 3 or len(b) < 3:
+        return False
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    if not long.startswith(short):
+        return False
+    return long[len(short):] in INFLECTIONS
+
+
+def hook_grounded(hook: str, transcript: str) -> bool:
+    """Every content word in the hook must have been said in the clip.
+
+    Stopwords are allowed, inflections of a spoken word are allowed, and numbers
+    are compared in digit form. Anything else would be an invented claim
+    ("scientists proved", "lose 10 pounds").
+    """
+    said = {token for token in _tokens(transcript) if token}
+    if not said:
+        return False
+    for token in _tokens(hook):
+        if not token or token in STOPWORDS or token in said:
+            continue
+        if any(_same_word(token, word) for word in said):
+            continue
+        return False
+    return True
+
+
+def trim_to_hook_words(hook: str) -> str:
+    """Drop harmless stopwords from the ends until the hook is HOOK_WORDS long.
+
+    The LLM overshoots by a word often ("Your brain is wired to spend"). Since a
+    stopword carries no claim, removing one from an edge keeps the hook honest
+    instead of throwing a usable hook away. Content words are never touched.
+
+    Trailing punctuation is stripped too: on screen a hook is a caption, not a
+    sentence, and the prompt asks for "no full stop" that the model still adds.
+    """
+    tokens = hook.split()
+    while len(tokens) > HOOK_WORDS:
+        if _tokens(tokens[0])[0] in STOPWORDS:
+            tokens = tokens[1:]
+        elif _tokens(tokens[-1])[0] in STOPWORDS:
+            tokens = tokens[:-1]
+        else:
+            break
+    if not tokens:
+        return ""
+    tokens[-1] = tokens[-1].rstrip(".,;:!?")
+    return " ".join(t for t in tokens if t)
+
+
+def build_hook(words: list[dict] | None, cfg) -> str:
+    """A 5-word hook written from the clip transcript, or "" when it cannot be trusted."""
+    if not bool(cfg("hook.enabled", True)):
+        return ""
+    transcript = " ".join(str(w["word"]).strip() for w in words or []).strip()
+    if not transcript:
+        warn("hook skipped: no transcript to write it from")
+        return ""
+    if not llm.available(cfg):
+        warn("hook skipped: no LLM configured")
+        return ""
+    prompt = (
+        "You write the on-screen hook for a vertical YouTube Short cut from a longer video.\n"
+        f'Transcript: "{transcript[:1200]}"\n\n'
+        f"Write exactly {HOOK_WORDS} words that make someone stop scrolling. It must describe "
+        "what is actually said in the transcript: do not invent facts, numbers, names or "
+        "promises, and use the speaker's own words where you can. No emoji, no hashtags, "
+        "no quotes, no full stop.\n"
+        'Return ONLY JSON: {"hook": string}.'
+    )
+    try:
+        data = llm.chat_json(prompt, cfg, max_tokens=300)
+        hook = trim_to_hook_words(" ".join(str(data.get("hook", "")).split()))
+    except Exception as exc:  # noqa: BLE001 - a hook is never worth losing the clip
+        warn(f"hook skipped: LLM failed ({exc})")
+        return ""
+    count = len(hook.split())
+    if count != HOOK_WORDS:
+        warn(f"hook skipped: LLM returned {count} words, need {HOOK_WORDS} ({hook!r})")
+        return ""
+    if not hook_grounded(hook, transcript):
+        warn(f"hook skipped: {hook!r} is not grounded in the transcript")
+        return ""
+    return hook
+
+
+# ---------------------------------------------------------------- moment finding
+
+TRANSCRIPT_VERSION = 1
+CHUNK_SECONDS = 600.0  # 10 minutes
+CHUNK_OVERLAP = 15.0  # words in the overlap are only kept once
+WINDOW_WORDS = 12000  # transcript words per LLM request
+MAX_WINDOWS = 12
+
+MOMENT_PROMPT = (
+    "Find the 10 moments in this video most likely to go viral as a 30-60 second short. "
+    "For each one give: start and end timestamp, a one-line reason, and a 5-word hook caption. "
+    "Sort from strongest to weakest. Return JSON only."
+)
+
+# Weight of each signal in the final ranking. Chat is optional, so the weights are
+# renormalised over the signals that actually exist.
+LLM_WEIGHT = 0.55
+LOUDNESS_WEIGHT = 0.30
+CHAT_WEIGHT = 0.15
+
+
+def _hms(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    hours, rem = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}"
+
+
+def parse_timestamp(value) -> float | None:
+    """Seconds from 83, "83.5", "1:23", "01:02:03", "83s" or "1m23s"."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value == value else None
+    text = str(value or "").strip().lower().replace(",", ".")
+    if not text:
+        return None
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) > 3:
+            return None
+        try:
+            numbers = [float(part) for part in parts]
+        except ValueError:
+            return None
+        total = 0.0
+        for number in numbers:
+            total = total * 60 + number
+        return total
+    if text.endswith("s") and "m" in text:
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)m(\d+(?:\.\d+)?)s", text)
+        return float(match.group(1)) * 60 + float(match.group(2)) if match else None
+    if text.endswith("m"):
+        try:
+            return float(text[:-1]) * 60
+        except ValueError:
+            return None
+    try:
+        return float(text.rstrip("s"))
+    except ValueError:
+        return None
+
+
+def validate_moment(
+    raw, duration: float, min_len: float = 20.0, max_len: float = 60.0
+) -> dict | None:
+    """A moment we are willing to trust: inside the video, forwards, 20-60s."""
+    if not isinstance(raw, dict):
+        return None
+    start = parse_timestamp(raw.get("start"))
+    end = parse_timestamp(raw.get("end"))
+    if start is None or end is None:
+        return None
+    # The spec is 20-60s regardless of a looser --min/--max on the command line.
+    lo, hi = max(20.0, float(min_len)), min(60.0, float(max_len))
+    if start < 0 or end > duration + 0.5:
+        return None
+    if end <= start:
+        return None
+    length = end - start
+    if length < lo or length > hi:
+        return None
+    return {
+        "start": round(start, 3),
+        "end": round(end, 3),
+        "length": round(length, 3),
+        "reason": " ".join(str(raw.get("reason") or "").split())[:200],
+        "hook": " ".join(str(raw.get("hook") or "").split()),
+    }
+
+
+def loudness_score(start: float, end: float, series: list[tuple[float, float]]) -> float:
+    """Mean RMS over the window, mapped from -60..0 dBFS to 0..1."""
+    values = [value for when, value in series if start <= when <= end]
+    if not values:
+        return 0.0
+    mean = sum(values) / len(values)
+    return round(max(0.0, min(1.0, (mean + 60.0) / 60.0)), 4)
+
+
+def chat_spikes(source: Path | None, duration: float) -> list[tuple[float, float]]:
+    """Chat activity as (timestamp, score 0..1) pairs.
+
+    TODO: parse a chat replay (YouTube live-chat JSON, Twitch VOD chat) that sits
+    next to the source, bucket the messages into ~10s bins and normalise the rate
+    to 0..1. Returning [] means "no chat signal", and `combined_score` then
+    renormalises the weights of the signals that do exist - so this can be filled
+    in later without touching the ranking.
+    """
+    return []
+
+
+def spike_score(
+    start: float, end: float, spikes: list[tuple[float, float]] | None
+) -> float | None:
+    """Mean chat score inside the window, or None when there is no chat signal."""
+    if not spikes:
+        return None
+    values = [score for when, score in spikes if start <= when <= end]
+    if not values:
+        return 0.0
+    return round(max(0.0, min(1.0, sum(values) / len(values))), 4)
+
+
+def combined_score(llm_rank: float, loudness: float, chat: float | None = None) -> float:
+    """Weighted blend, renormalised over the signals that exist (chat is optional)."""
+    parts = [(LLM_WEIGHT, llm_rank), (LOUDNESS_WEIGHT, loudness)]
+    if chat is not None:
+        parts.append((CHAT_WEIGHT, chat))
+    total = sum(weight for weight, _ in parts) or 1.0
+    return round(sum(weight * value for weight, value in parts) / total, 4)
+
+
+def sentence_ends(words: list[dict]) -> list[float]:
+    """End times of words that finish a sentence."""
+    ends: list[float] = []
+    for word in words:
+        text = str(word.get("word", "")).strip()
+        if text and text.rstrip("\"')]").endswith(SENTENCE_END):
+            ends.append(round(float(word["end"]), 3))
+    return ends
+
+
+def snap_window(
+    start: float,
+    end: float,
+    words: list[dict],
+    duration: float,
+    min_len: float,
+    max_len: float,
+    max_shift: float = SNAP_MAX_SHIFT,
+) -> tuple[float, float]:
+    """Move both ends onto sentence boundaries, keeping the 20-60s window."""
+    snapped, _ = snap_to_sentence(start, words, duration, min_len, max_shift)
+    ends = [
+        when
+        for when in sentence_ends(words)
+        if snapped + min_len - 0.05 <= when <= snapped + max_len + 0.05
+        and abs(when - end) <= max_shift
+    ]
+    if ends:
+        finish = min(ends, key=lambda when: abs(when - end))
+    else:
+        finish = min(max(end, snapped + min_len), snapped + max_len, duration)
+    if finish <= snapped:
+        finish = min(duration, snapped + min_len)
+    return round(snapped, 3), round(finish, 3)
+
+
+def transcript_lines(words: list[dict], per_line: int = 14) -> list[str]:
+    """Timestamped lines, so every timestamp the LLM returns is absolute."""
+    lines: list[str] = []
+    for index in range(0, len(words), per_line):
+        group = words[index : index + per_line]
+        text = " ".join(str(word["word"]).strip() for word in group)
+        lines.append(f"[{_hms(group[0]['start'])}] {text}")
+    return lines
+
+
+def transcript_windows(
+    words: list[dict], window_words: int = WINDOW_WORDS, max_windows: int = MAX_WINDOWS
+) -> list[str]:
+    """Split the transcript into requests that fit the model's context."""
+    windows: list[str] = []
+    current: list[str] = []
+    count = 0
+    for line in transcript_lines(words):
+        size = len(line.split())
+        if current and count + size > window_words:
+            windows.append("\n".join(current))
+            current, count = [], 0
+        current.append(line)
+        count += size
+    if current:
+        windows.append("\n".join(current))
+    if len(windows) > max_windows:
+        warn(
+            f"transcript is {len(windows)} windows long; only the first {max_windows} "
+            "are sent (raise moments.max_windows for a longer video)"
+        )
+        windows = windows[:max_windows]
+    return windows
+
+
+def _moment_prompt(window: str) -> str:
+    return (
+        MOMENT_PROMPT
+        + '\n\nJSON shape: {"moments": [{"start": "H:MM:SS", "end": "H:MM:SS", '
+        '"reason": "one line", "hook": "five words"}]}\n\nTranscript:\n'
+        + window
+    )
+
+
+def plan_moments(
+    transcript: list[dict],
+    series: list[tuple[float, float]],
+    duration: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+    cfg,
+    source: Path | None = None,
+) -> list[dict]:
+    """Ask the LLM for moments, validate them, blend in loudness/chat, snap, dedupe."""
+    if not transcript or count <= 0 or not llm.available(cfg):
+        return []
+
+    windows = transcript_windows(
+        transcript,
+        int(cfg("moments.window_words", WINDOW_WORDS)),
+        int(cfg("moments.max_windows", MAX_WINDOWS)),
+    )
+    spikes = chat_spikes(source, duration)
+    candidates: list[dict] = []
+    for index, window in enumerate(windows, start=1):
+        log(f"asking the LLM for moments (window {index}/{len(windows)})")
+        try:
+            data = llm.chat_json(_moment_prompt(window), cfg, max_tokens=3000)
+        except Exception as exc:  # noqa: BLE001 - fall back to loudness
+            warn(f"moment finder window {index} failed ({exc})")
+            continue
+        items = data.get("moments") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            warn(f"moment finder window {index}: no moments list in the answer")
+            continue
+        for position, raw in enumerate(items[:10]):
+            moment = validate_moment(raw, duration, min_len, max_len)
+            if not moment:
+                continue
+            # Strongest first in each answer, so the first entry gets 1.0.
+            moment["llm"] = round(max(0.1, 1.0 - position * 0.1), 3)
+            candidates.append(moment)
+
+    if not candidates:
+        return []
+
+    for moment in candidates:
+        moment["loudness"] = loudness_score(moment["start"], moment["end"], series)
+        moment["chat"] = spike_score(moment["start"], moment["end"], spikes)
+        moment["score"] = combined_score(moment["llm"], moment["loudness"], moment["chat"])
+
+    # Snap both ends, then drop anything the snap pushed out of 20-60s.
+    kept: list[dict] = []
+    for moment in candidates:
+        start, end = snap_window(
+            moment["start"], moment["end"], transcript, duration, min_len, max_len
+        )
+        length = round(end - start, 3)
+        if length < min_len - 0.05 or length > max_len + 0.05:
+            continue
+        moment.update({"start": start, "end": end, "length": length})
+        kept.append(moment)
+
+    # Strongest first, never overlapping (one second of breathing room).
+    kept.sort(key=lambda item: item["score"], reverse=True)
+    chosen: list[dict] = []
+    for moment in kept:
+        if any(
+            moment["start"] < other["end"] + 1.0 and other["start"] < moment["end"] + 1.0
+            for other in chosen
+        ):
+            continue
+        chosen.append(moment)
+        if len(chosen) >= count:
+            break
+    return chosen
+
+
+def loudness_moments(
+    series: list[tuple[float, float]],
+    duration: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+) -> list[dict]:
+    """The Phase 4 picker, shaped like a moment so the caller has one path."""
+    target = min(max(DEFAULT_TARGET, min_len), max_len)
+    moments: list[dict] = []
+    for start in pick_starts(series, duration, count, min_len, max_len):
+        start, length = fit_window(start, target, duration, min_len, max_len)
+        moments.append(
+            {
+                "start": start,
+                "end": round(start + length, 3),
+                "length": length,
+                "reason": "loudest window (LLM moments unavailable)",
+                "hook": "",
+                "llm": None,
+                "loudness": loudness_score(start, start + length, series),
+                "chat": None,
+                "score": 0.0,
+            }
+        )
+    return moments
+
+
+def slice_words(words: list[dict], start: float, length: float) -> list[dict]:
+    """Clip-time words for [start, start+length], from a source-time transcript."""
+    end = start + length
+    out: list[dict] = []
+    for word in words:
+        if float(word["end"]) <= start or float(word["start"]) >= end:
+            continue
+        when = max(0.0, float(word["start"]) - start)
+        finish = min(length, float(word["end"]) - start)
+        if finish <= when:
+            continue
+        out.append({"word": word["word"], "start": round(when, 3), "end": round(finish, 3)})
+    return out
+
+
+# ------------------------------------------------------------------ transcript cache
+
+
+def _cache_key(source: Path) -> str:
+    stat = source.stat()
+    raw = f"{source.resolve()}|{stat.st_size}|{int(stat.st_mtime)}|{WHISPER_MODEL}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def transcript_cache_path(source: Path, cache_dir: Path) -> Path:
+    return cache_dir / f"transcript-{_cache_key(source)}.json"
+
+
+def load_transcript(path: Path) -> list[dict] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if data.get("version") != TRANSCRIPT_VERSION:
+        return None
+    words = data.get("words")
+    return words if isinstance(words, list) and words else None
+
+
+def save_transcript(path: Path, source: Path, duration: float, words: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": TRANSCRIPT_VERSION,
+                "source": str(source),
+                "duration": round(float(duration), 3),
+                "model": WHISPER_MODEL,
+                "words": words,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def transcribe_full(
+    source: Path,
+    cache_dir: Path,
+    duration: float,
+    cfg,
+    chunk_seconds: float | None = None,
+    overlap: float | None = None,
+) -> list[dict] | None:
+    """The whole video's word timings, in ~10 min chunks, cached on disk.
+
+    None means faster-whisper is not installed; [] means there is no audio.
+    """
+    cache = transcript_cache_path(source, cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = load_transcript(cache)
+    if cached is not None:
+        log(f"transcript: using the cached one ({len(cached)} words, {cache.name})")
+        return cached
+    if duration <= 0:
+        return []
+
+    chunk = max(30.0, float(chunk_seconds or cfg("moments.chunk_seconds", CHUNK_SECONDS)))
+    gap = float(overlap if overlap is not None else cfg("moments.overlap_seconds", CHUNK_OVERLAP))
+    gap = max(0.0, min(gap, chunk / 2))
+    starts: list[float] = []
+    when = 0.0
+    while when < duration:
+        starts.append(round(when, 3))
+        if when + chunk >= duration:
+            break
+        when += chunk - gap
+
+    log(
+        f"transcribing the full video: {len(starts)} chunk(s) of ~{chunk / 60:.0f} min "
+        f"(this is the slow part on CPU)"
+    )
+    words: list[dict] = []
+    for index, chunk_start in enumerate(starts, start=1):
+        chunk_end = min(duration, chunk_start + chunk)
+        audio = cache_dir / f"chunk_{index:03d}.wav"
+        began = time.time()
+        try:
+            _extract_audio(source, chunk_start, chunk_end - chunk_start, audio)
+            part = transcribe(audio)
+        finally:
+            audio.unlink(missing_ok=True)
+        if part is None:
+            return None
+        for word in part:
+            word["start"] = round(float(word["start"]) + chunk_start, 3)
+            word["end"] = round(float(word["end"]) + chunk_start, 3)
+        if index > 1 and gap:
+            # The overlap was already transcribed; keep each word once.
+            part = [word for word in part if word["start"] >= chunk_start + gap / 2]
+        words.extend(part)
+        log(
+            f"  chunk {index}/{len(starts)}: {chunk_start:.0f}-{chunk_end:.0f}s -> "
+            f"{len(part)} words ({time.time() - began:.1f}s)"
+        )
+
+    words.sort(key=lambda word: word["start"])
+    if words:
+        save_transcript(cache, source, duration, words)
+        log(f"transcript cached: {cache} ({len(words)} words)")
+    return words
+
+
+def _extract_audio(src: Path, start: float, length: float, out: Path) -> None:
+    ffmpeg(
+        [
+            "-ss",
+            f"{start:.3f}",
+            "-t",
+            f"{length:.3f}",
+            "-i",
+            str(src),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            str(out),
+        ]
+    )
+
+
+def render_clip(
+    source: Path,
+    out: Path,
+    start: float,
+    length: float,
+    chain: str,
+    cwd: Path,
+    subs: Path | None = None,
+    bottom: Path | None = None,
+    has_audio: bool = True,
+) -> None:
+    """Encode one vertical clip from `source`.
+
+    Shared by `clip` and `rerender` on purpose: a rerender must produce exactly the
+    same kind of file as the original, so both go through this one call.
+    """
+    # Seek on the input (fast + accurate with -ss before -i), and limit the
+    # length on the *output* so the result is exactly `length` seconds. An
+    # input -t on top of that drops the first frame after the seek and lands
+    # one frame short.
+    args = ["-ss", f"{start:.3f}", "-i", str(source)]
+    if bottom:
+        # Loop the b-roll forever; the output -t below stops the render.
+        args += ["-stream_loop", "-1", "-i", str(bottom)]
+    graph = chain
+    video_label = "[vout]"
+    if subs is not None:
+        graph = f"{chain};[vout]ass={subs.name}[vcap]"
+        video_label = "[vcap]"
+    args += [
+        "-filter_complex",
+        graph,
+        "-map",
+        video_label,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if has_audio:
+        args += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    # Absolute output: ffmpeg runs inside `work` so the .ass file can be
+    # referenced by bare name, and a relative output would land there too -
+    # then get deleted with the work folder.
+    # The output -t is what pins the length when --bottom loops forever:
+    # -shortest alone overshoots by a frame or two of the looped input.
+    args += [
+        "-t",
+        f"{length:.3f}",
+        "-movflags",
+        "+faststart",
+        "-shortest",
+        str(out.resolve()),
+    ]
+    ffmpeg(args, cwd=cwd)
+    if not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError(f"ffmpeg reported success but wrote no file: {out}")
+
+
+# ------------------------------------------------------------------------ metadata
+
+
+def build_meta(
+    source: Path,
+    index: int,
+    words: list[dict] | None,
+    cfg,
+    duration: float,
+    credit: str = "",
+    source_url: str = "",
+    hook: str = "",
+) -> dict:
+    """LLM title/description from the transcript, else something honest."""
+    transcript = " ".join(w["word"] for w in words or []).strip()
+    fallback_title = f"{source.stem.replace('_', ' ')[:60]} - clip {index}"
+
+    def with_credit(description: str) -> str:
+        """Attribution is required, so it is appended whatever wrote the description."""
+        if not credit:
+            return description.strip()
+        line = f"Clip from {credit}" + (f" - {source_url}" if source_url else "")
+        if line in description:
+            return description.strip()
+        return f"{description.strip()}\n\n{line}".strip()
+
+    if transcript and llm.available(cfg):
+        prompt = (
+            "Write metadata for a vertical YouTube Short cut from a longer video.\n"
+            f'Transcript: "{transcript[:1200]}"\n\n'
+            "Return ONLY JSON: {\"title\": string (under 60 chars, curiosity driven, "
+            "no emoji), \"description\": string (1-2 sentences then 3 hashtags then "
+            "\"#Shorts\"), \"tags\": array of 8-12 lowercase keywords}."
+        )
+        try:
+            data = llm.chat_json(prompt, cfg, max_tokens=2000)
+            description = str(data.get("description", "")).strip()
+            if "#shorts" not in description.lower():
+                description = (description + "\n\n#Shorts").strip()
+            return {
+                "title": str(data.get("title") or fallback_title)[:100].strip(),
+                "description": with_credit(description),
+                "tags": [str(t).strip().lower() for t in (data.get("tags") or []) if str(t).strip()][:14],
+                "transcript": transcript[:2000],
+                "credit": credit,
+                "source_url": source_url,
+                "hook": hook,
+            }
+        except Exception as exc:  # noqa: BLE001 - metadata is never worth losing a clip
+            warn(f"clip metadata LLM failed ({exc}); using fallback title")
+
+    if credit:
+        fallback = f"Clip from {credit}" + (f" - {source_url}" if source_url else "")
+    else:
+        fallback = f"Clip from {source.stem}."
+    fallback += "\n\n#clips #Shorts"
+    return {
+        "title": fallback_title[:100],
+        "description": with_credit(fallback),
+        "tags": ["clips", "shorts", "highlights", "gaming"],
+        "transcript": transcript[:2000],
+        "credit": credit,
+        "source_url": source_url,
+        "hook": hook,
+    }
+
+
+# --------------------------------------------------------------------------- main
+
+
+def clip_video(
+    source: Path,
+    cfg,
+    channel: str = "",
+    count: int = 0,
+    min_len: float = 20.0,
+    max_len: float = 60.0,
+    layout: str = "auto",
+    facecam: str = "",
+    split_ratio: float | None = None,
+    bottom: str = "",
+    do_captions: bool | None = None,
+    do_upload: bool = False,
+    privacy: str | None = None,
+    keep_work: bool = False,
+    source_url: str = "",
+) -> list[dict]:
+    if layout not in LAYOUTS + ("auto",):
+        raise ValueError(f"layout must be one of auto, {', '.join(LAYOUTS)}")
+    if min_len < 3 or max_len <= min_len:
+        raise ValueError("need 3 <= --min < --max")
+    ratio = float(split_ratio if split_ratio is not None else cfg("split_ratio", 0.45))
+    if not 0.25 <= ratio <= 0.75:
+        raise ValueError("split_ratio must be between 0.25 and 0.75 (0.45 = 45% creator pane)")
+    bottom_path = Path(bottom) if bottom else None
+    if bottom_path and not bottom_path.exists():
+        raise FileNotFoundError(f"no such --bottom video: {bottom_path}")
+    if bottom_path and layout in ("crop", "pad"):
+        raise ValueError("--bottom needs --layout split (or auto): the b-roll replaces the game pane")
+
+    # The allow-list check happens before anything touches the file.
+    allowed = sources.resolve(cfg, channel)
+    log(f"source allowed: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+    if allowed.notes:
+        log(f"  campaign rules: {allowed.notes}")
+
+    count = int(count or cfg("clips_per_video", 3))
+    if count <= 0:
+        raise ValueError("clips_per_video must be at least 1")
+    if do_captions is None:
+        do_captions = bool(cfg("captions", True))
+    facecam = facecam or allowed.facecam
+
+    source = Path(source)
+    if not source.exists():
+        raise FileNotFoundError(f"no such video: {source}")
+
+    info = probe(source)
+    if info["duration"] <= 0:
+        raise RuntimeError(f"could not read the duration of {source}")
+    log(
+        f"source: {source.name} {info['width']}x{info['height']} "
+        f"{info['duration']:.1f}s audio={'yes' if info['has_audio'] else 'no'}"
+    )
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    work = cfg.dir("paths.work", "work") / f"{stamp}-clip-{slugify(source.stem, 30)}"
+    # Stable path on purpose: work/<run>/ is deleted after a render, and the whole
+    # point of the preview is to be checkable afterwards.
+    preview = work.parent / "preview.png"
+    out_dir = cfg.dir("paths.out", "out")
+    work.mkdir(parents=True, exist_ok=True)
+
+    # ---- facecam box: --facecam, then allowed_sources, then detection, then crop
+    margin = float(cfg("facecam_margin", 0.10))
+    explicit = (facecam or "").strip()
+    box: tuple[int, int, int, int] | None = None
+    if explicit:
+        box = parse_facecam(explicit, info["width"], info["height"])
+        log(f"facecam ({'--facecam' if facecam else 'allowed_sources'}): {box[0]}:{box[1]}:{box[2]}:{box[3]}")
+    elif layout in ("auto", "split") and not bottom_path:
+        found = detect_facecam(source, info["width"], info["height"], preview, margin)
+        if found["accepted"] and found["box"]:
+            box = found["box"]
+            log(
+                f"facecam auto-detected ({found['corner']} corner, {found['score']:.1f}x edge "
+                f"contrast, {found['peak']:.1f}x peak): {box[0]}:{box[1]}:{box[2]}:{box[3]}"
+            )
+            log(f"  check the box here: {found['preview']}")
+        else:
+            # Never guess silently: the preview shows the candidate in red (or the
+            # bare frame when nothing was found at all).
+            candidate = found.get("candidate")
+            where = (
+                f"best guess {candidate[0]}:{candidate[1]}:{candidate[2]}:{candidate[3]} "
+                f"scored {found['score']:.1f}x edge contrast / {found['peak']:.1f}x peak "
+                f"(needs {MIN_SCORE:.1f}x, {MIN_PEAK:.1f}x peak and a clear winner)"
+                if candidate
+                else found["reason"] or "no rectangle stood out"
+            )
+            warn(f"auto-detect could not find a facecam: {where}")
+            warn(f"  look at {found['preview']} - the candidate is drawn in red")
+            warn("  then pass --facecam x:y:w:h or add it to allowed_sources[<channel>]")
+    if box:
+        box = expand_box(box, info["width"], info["height"], margin)
+    if bottom_path and not box:
+        # Talking-only video: the source itself is the top pane, the b-roll is below.
+        box = (0, 0, info["width"], info["height"])
+        log("talking-only mode: the source fills the top pane, the b-roll fills the bottom")
+
+    if layout == "auto":
+        layout = "split" if box else "crop"
+        log(f"layout: {layout} (auto)" + ("" if box else " - no facecam, cropping instead"))
+    if layout == "split" and not box:
+        raise ValueError(
+            "--layout split needs a facecam box: pass --facecam x:y:w:h, add "
+            "allowed_sources[<channel>].facecam, or let auto-detect find it"
+        )
+    if layout != "split" and explicit:
+        warn("--facecam is ignored unless --layout split")
+
+    series = loudness_series(source) if info["has_audio"] else []
+    if info["has_audio"] and not series:
+        warn("could not read the loudness profile; spacing clips evenly")
+    target = min(max(DEFAULT_TARGET, min_len), max_len)
+
+    # ---- moments: full transcript -> LLM -> loudness -> sentence boundaries
+    whisper_ready = True
+    moments_enabled = bool(cfg("moments.enabled", True))
+    cache_dir = cfg.dir("paths.work", "work") / "cache"
+    transcript: list[dict] | None = None
+    moments: list[dict] = []
+    # Why the LLM picker was not used, so the fallback can say so in one line
+    # instead of leaving the user to guess why every clip scored 0.00.
+    skip_reason = ""
+    if not moments_enabled:
+        skip_reason = "moments.enabled is false in config.json"
+    elif not info["has_audio"]:
+        skip_reason = "the source has no audio track"
+    else:
+        try:
+            transcript = transcribe_full(source, cache_dir, info["duration"], cfg)
+        except Exception as exc:  # noqa: BLE001 - the loudness picker still works
+            warn(f"moment finder skipped: could not transcribe the video ({exc})")
+            transcript = None
+            skip_reason = f"transcription failed ({exc})"
+        if transcript is None:
+            whisper_ready = False
+            warn("moment finder skipped: faster-whisper is not installed")
+            skip_reason = skip_reason or "faster-whisper is not installed"
+        elif not transcript:
+            skip_reason = "the transcript came back empty"
+        else:
+            moments = plan_moments(
+                transcript, series, info["duration"], count, min_len, max_len, cfg, source
+            )
+            if not moments:
+                skip_reason = "the LLM returned no usable moments"
+
+    if not moments:
+        if skip_reason:
+            warn(f"LLM moment picker skipped ({skip_reason}) - using the loudness picker instead")
+        moments = loudness_moments(series, info["duration"], count, min_len, max_len)
+    if not moments:
+        warn("nothing to cut")
+        return []
+
+    log(f"planned {len(moments)} clip(s):")
+    for number, moment in enumerate(moments, start=1):
+        log(
+            f"  {number}. {moment['start']:.1f}-{moment['end']:.1f}s "
+            f"({moment['length']:.1f}s) score {moment['score']:.2f} - {moment['reason']}"
+            + (f" | hook: {moment['hook']}" if moment.get("hook") else "")
+        )
+
+    w = int(cfg("video.width", 1080))
+    h = int(cfg("video.height", 1920))
+    fps = int(cfg("video.fps", 30))
+    chain = layout_filter(layout, w, h, fps, box, ratio, 1 if bottom_path else None)
+    if bottom_path:
+        log(f"bottom pane: {bottom_path.name} (looped, muted)")
+
+    # In split mode captions sit on the boundary between the two panes, which is
+    # exactly where the reference style puts them.
+    seam = float(split_heights(h, ratio)[0]) if layout == "split" else None
+    if seam is not None and do_captions:
+        log(f"captions centred on the pane seam (y={seam:.0f})")
+
+    # Attribution is part of the deal, not an option: it goes in the frame and in
+    # the description. `url` is only used when the allow-list actually has one.
+    credit_text = f"credit {allowed.credit}".strip() if allowed.credit else ""
+    # A downloaded source carries its own URL, so the description links the exact
+    # video rather than only the channel.
+    clip_url = (source_url or "").strip() or allowed.url
+    if credit_text and not clip_url:
+        warn(
+            "allowed_sources[...].url is empty, so the description has no source link "
+            '(add "url": "https://..." to that entry)'
+        )
+    hook_enabled = bool(cfg("hook.enabled", True))
+
+    whisper_ready = True
+    results: list[dict] = []
+    for index, moment in enumerate(moments, start=1):
+        start = float(moment["start"])
+        length = float(moment.get("length") or 0.0)
+
+        # LLM moments were snapped in plan_moments; the loudness fallback is not.
+        if moment.get("llm") is None and info["has_audio"] and whisper_ready:
+            try:
+                around = transcript
+                if around is None:
+                    around = _padded_words(source, work, index, start, info["duration"])
+                if around is None:
+                    whisper_ready = False
+                    warn(
+                        "sentence snapping skipped: faster-whisper is not installed "
+                        "(pip install faster-whisper)"
+                    )
+                elif around:
+                    was = start
+                    finish = start + (length or target)
+                    start, finish = snap_window(
+                        start, finish, around, info["duration"], min_len, max_len
+                    )
+                    length = round(finish - start, 3)
+                    moment.update({"start": start, "end": finish, "length": length})
+                    if abs(start - was) > 0.01:
+                        log(
+                            f"clip {index}: start snapped {was:.1f}s -> {start:.1f}s "
+                            f"(sentence boundary, {length:.1f}s clip)"
+                        )
+            except Exception as exc:  # noqa: BLE001 - snapping is best-effort
+                warn(f"clip {index}: could not snap to a sentence boundary ({exc})")
+
+        if length <= 0:
+            start, length = fit_window(start, target, info["duration"], min_len, max_len)
+            moment.update({"start": start, "end": round(start + length, 3), "length": length})
+
+        words: list[dict] | None = None
+        subs: Path | None = None
+        if info["has_audio"] and whisper_ready and (do_captions or hook_enabled):
+            if transcript:
+                # The full transcript is already on disk; slice it instead of
+                # transcribing the same audio a second time.
+                words = slice_words(transcript, start, length)
+                if not words:
+                    warn(f"clip {index}: no speech found in this window")
+            else:
+                audio = work / f"seg_{index:02d}.wav"
+                try:
+                    _extract_audio(source, start, length, audio)
+                    words = transcribe(audio)
+                    if words is None:
+                        whisper_ready = False
+                        warn(
+                            "transcription skipped: faster-whisper is not installed "
+                            "(pip install faster-whisper; --captions off + hook.enabled=false skips it)"
+                        )
+                    elif not words:
+                        warn(f"clip {index}: no speech found")
+                except Exception as exc:  # noqa: BLE001 - captions must not kill the clip
+                    warn(f"clip {index}: transcription failed ({exc})")
+
+        # The moment finder already wrote a hook; use it when it passes the same
+        # 5-word + grounded checks, and only ask the LLM again when it does not.
+        hook = ""
+        planned = str(moment.get("hook") or "").strip()
+        if planned and hook_enabled and words:
+            said = " ".join(str(word["word"]) for word in words)
+            candidate = trim_to_hook_words(planned)
+            if len(candidate.split()) == HOOK_WORDS and hook_grounded(candidate, said):
+                hook = candidate
+                log(f'clip {index}: hook (planned): "{hook}"')
+        if not hook and hook_enabled:
+            hook = build_hook(words, cfg)
+            if hook:
+                log(f'clip {index}: hook: "{hook}"')
+
+        # The credit is burned in even with --captions off; that flag only turns
+        # off the karaoke lines.
+        if words or hook or credit_text:
+            subs = captions.build_ass(
+                words if do_captions else [],
+                work / f"subs_{index:02d}.ass",
+                cfg,
+                seam,
+                hook=hook,
+                credit=credit_text,
+                duration=length,
+            )
+
+        out = out_dir / f"{stamp}-{slugify(source.stem, 36)}-clip{index}.mp4"
+        render_clip(
+            source=source,
+            out=out,
+            start=start,
+            length=length,
+            chain=chain,
+            cwd=work,
+            subs=subs,
+            bottom=bottom_path,
+            has_audio=info["has_audio"],
+        )
+
+        meta = build_meta(
+            source,
+            index,
+            words,
+            cfg,
+            length,
+            credit=allowed.credit,
+            source_url=clip_url,
+            hook=hook,
+        )
+        meta.update(
+            {
+                "file": str(out),
+                "duration": round(length, 2),
+                "source": str(source),
+                "start": round(start, 2),
+                "layout": layout,
+                "clip_index": index,
+                "score": round(float(moment.get("score") or 0.0), 4),
+                "reason": str(moment.get("reason") or ""),
+                "llm_rank": moment.get("llm"),
+                "loudness": moment.get("loudness"),
+                # Everything `rerender` needs to rebuild this clip without the LLM
+                # or a new moment search. `layout: split` is only usable with a box,
+                # so it is recorded even when the box came from auto-detection.
+                "channel": allowed.name,
+                "facecam": f"{box[0]}:{box[1]}:{box[2]}:{box[3]}" if box else "",
+                "split_ratio": ratio,
+                "captions": do_captions,
+                "hook_enabled": hook_enabled,
+                "bottom": str(bottom_path) if bottom_path else "",
+            }
+        )
+        (out_dir / f"{out.stem}.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        log(f"clip {index}/{len(moments)}: {start:.1f}s +{length:.1f}s [{layout}] -> {out.name}")
+
+        # Everything goes through the approval queue. A clip is only published by
+        # `queue publish`, after approval, so --upload here cannot bypass the gate.
+        try:
+            queue.enqueue(cfg, out, meta)
+        except Exception as exc:  # noqa: BLE001 - a full queue must not lose the clip
+            warn(f"could not queue {out.name}: {exc}")
+            warn(f"the clip was kept at {out}")
+        if do_upload:
+            warn("--upload is ignored for clips: approve it, then run `run.py queue publish <id>`")
+
+        results.append(meta)
+
+    if not keep_work:
+        shutil.rmtree(work, ignore_errors=True)
+        log("work files cleaned up")
+    return results

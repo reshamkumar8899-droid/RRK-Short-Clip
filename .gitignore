@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+opencode.json
+secrets/token.json
+secrets/client_secret.json
+out/
+work/
+queue/
+state.json
+assets/cache/
