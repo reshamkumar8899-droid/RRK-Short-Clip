@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import re
 import time
+from pathlib import Path
 
 import requests
 
@@ -114,8 +117,35 @@ def _post(url: str, body: dict, headers: dict, timeout: int = 180, attempts: int
     raise last
 
 
-def _chat_once(prompt: str, cfg, json_mode: bool, max_tokens: int) -> tuple[str, str]:
-    """One request. Returns (text, finish_reason)."""
+def _image_parts(images) -> list[dict]:
+    """Gemini inline image parts. The bytes never go to a log line."""
+    parts: list[dict] = []
+    for image in images or []:
+        path = Path(image)
+        mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        parts.append({"inlineData": {"mimeType": mime, "data": data}})
+    return parts
+
+
+def _openai_content(prompt: str, images) -> object:
+    if not images:
+        return prompt
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for image in images:
+        path = Path(image)
+        mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        content.append(
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+        )
+    return content
+
+
+def _chat_once(
+    prompt: str, cfg, json_mode: bool, max_tokens: int, images=None
+) -> tuple[str, str]:
+    """One request. Returns (text, finish_reason). `images` are optional file paths."""
     global LAST_MODEL
     p = provider(cfg)
     model = cfg("llm.model", DEFAULT_GEMINI_MODEL)
@@ -125,8 +155,9 @@ def _chat_once(prompt: str, cfg, json_mode: bool, max_tokens: int) -> tuple[str,
         key = os.getenv("GEMINI_API_KEY")
         if not key:
             raise LLMUnavailable("GEMINI_API_KEY is not set (add it to .env)")
+        parts = [{"text": prompt}] + _image_parts(images)
         body = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": temp, "maxOutputTokens": max_tokens},
         }
         if json_mode:
@@ -198,7 +229,7 @@ def _chat_once(prompt: str, cfg, json_mode: bool, max_tokens: int) -> tuple[str,
             "model": model,
             "temperature": temp,
             "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [{"role": "user", "content": _openai_content(prompt, images)}],
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
@@ -223,9 +254,11 @@ def _chat_once(prompt: str, cfg, json_mode: bool, max_tokens: int) -> tuple[str,
     raise LLMUnavailable("no LLM configured (set llm.provider + API key)")
 
 
-def chat(prompt: str, cfg, json_mode: bool = True, max_tokens: int = 8000) -> str:
+def chat(
+    prompt: str, cfg, json_mode: bool = True, max_tokens: int = 8000, images=None
+) -> str:
     """Return the model's raw text answer."""
-    return _chat_once(prompt, cfg, json_mode, max_tokens)[0]
+    return _chat_once(prompt, cfg, json_mode, max_tokens, images=images)[0]
 
 
 def _probe_note(exc: LLMUnavailable) -> str:
@@ -288,11 +321,14 @@ def parse_json(text: str) -> dict:
     raise ValueError(f"model did not return JSON: {text[:300]}")
 
 
-def chat_json(prompt: str, cfg, max_tokens: int = 8000) -> dict:
-    """Ask for JSON. Retries once if the answer was cut off or unparsable."""
+def chat_json(prompt: str, cfg, max_tokens: int = 8000, images=None) -> dict:
+    """Ask for JSON. Retries once if the answer was cut off or unparsable.
+
+    `images` is a list of local image paths (used by the game-footage check).
+    """
     last_text = ""
     for attempt in (1, 2):
-        text, finish = _chat_once(prompt, cfg, True, max_tokens)
+        text, finish = _chat_once(prompt, cfg, True, max_tokens, images=images)
         last_text = text
         truncated = finish.upper() in TRUNCATED_REASONS
 

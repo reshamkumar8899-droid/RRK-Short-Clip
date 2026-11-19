@@ -30,10 +30,9 @@ class YouTubePublisher(Publisher):
         chosen = privacy or self.cfg("publish.youtube.privacy", "private")
         log(f"publishing {video.name} to youtube as {chosen}")
 
-        # The upload guards from `make` still apply: never publish a placeholder,
-        # a silent-voiced video, or one cut from a channel outside the allow-list.
         from pipeline import upload_guards
 
+        # Never publish a placeholder or a silent-voiced video.
         blockers = upload_guards.blockers_for(clip)
         if blockers:
             raise RuntimeError("refusing to upload: " + "; ".join(blockers))

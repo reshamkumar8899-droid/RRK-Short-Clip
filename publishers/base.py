@@ -1,8 +1,8 @@
 """The publisher interface.
 
 One clip in, one `PublishResult` out. Adding a platform means adding a subclass
-here and registering it in `get_publisher` - nothing in the queue, the CLI or the
-safety checks has to know which platform it is talking to.
+here and registering it in `get_publisher` - the CLI and the publisher never learn
+which platform it is talking to.
 
 `dry_run` must be honest: a dry run performs every check and returns the result
 it *would* have produced, without sending anything anywhere. That is what makes
@@ -75,7 +75,7 @@ class Publisher:
     # -- main entry point --------------------------------------------------
 
     def publish(self, clip: dict, dry_run: bool = False, privacy: str | None = None) -> PublishResult:
-        """Publish one queued clip. Raises RuntimeError with a readable message."""
+        """Publish one clip. Raises RuntimeError with a readable message."""
         video = Path(str(clip["file"]))
         if not video.exists():
             raise RuntimeError(f"the clip file is gone: {video}")

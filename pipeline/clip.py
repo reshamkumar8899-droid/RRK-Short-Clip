@@ -5,9 +5,8 @@ Finds loud/active moments in a source file, cuts them to 20-60s, reframes to
 from the actual speech when faster-whisper is installed, and writes the same
 .json sidecar the rest of the pipeline already understands.
 
-Only local files, and only channels listed in `allowed_sources`: downloading and
-reposting someone else's stream is exactly what earns the copyright strikes those
-"clipping" reels never mention.
+Only local files. Downloading and reposting someone else's stream is your
+responsibility; this module no longer checks an allow-list.
 """
 
 from __future__ import annotations
@@ -21,11 +20,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import captions, llm, queue, sources, upload as uploadmod
+from . import captions, llm, sources
+from .translit import apply_script
 from .util import ffmpeg, ffprobe_duration, log, slugify, warn
 
 DEFAULT_TARGET = 30.0
 LAYOUTS = ("crop", "pad", "split")
+STYLES = ("card", "plain")
 
 
 # --------------------------------------------------------------------- clip window
@@ -239,6 +240,49 @@ def split_heights(h: int, ratio: float) -> tuple[int, int]:
     return cam_h, main_h
 
 
+def style_settings(cfg, override: str | None = None) -> str:
+    """'card' (the reference-reel look) or 'plain' (the previous split)."""
+    style = str(
+        override if override is not None else cfg("layout.style", "card")
+    ).strip().lower()
+    if style not in STYLES:
+        raise ValueError(f"layout.style must be one of: {', '.join(STYLES)}")
+    return style
+
+
+def card_settings(cfg, w: int, h: int, ratio: float) -> dict:
+    """Sizes for the card layout: panes, card height/width cap, radius and blur."""
+    cam_h, main_h = split_heights(h, ratio)
+    height_ratio = min(1.0, max(0.10, float(cfg("layout.card_height", 0.82))))
+    width_ratio = min(1.0, max(0.10, float(cfg("layout.card_max_width", 0.75))))
+    card_h = int(round(cam_h * height_ratio))
+    card_h = max(2, card_h - card_h % 2)
+    max_w = int(round(w * width_ratio))
+    max_w = max(2, max_w - max_w % 2)
+    return {
+        "cam_h": cam_h,
+        "main_h": main_h,
+        "card_h": card_h,
+        "max_w": max_w,
+        "radius": max(0, int(cfg("layout.card_radius", 14))),
+        "blur": max(0, int(cfg("layout.blur", 30))),
+    }
+
+
+def _rounded_mask(radius: int) -> str:
+    """geq alpha expression for a rounded rectangle (W/H are the card size)."""
+    r = max(1, int(radius))
+    corner = r * r
+    return (
+        "if("
+        f"lt(X,{r})*lt(Y,{r})*lte(pow(X-{r},2)+pow(Y-{r},2),{corner})+"
+        f"gt(X,W-{r})*lt(Y,{r})*lte(pow(X-(W-{r}),2)+pow(Y-{r},2),{corner})+"
+        f"lt(X,{r})*gt(Y,H-{r})*lte(pow(X-{r},2)+pow(Y-(H-{r}),2),{corner})+"
+        f"gt(X,W-{r})*gt(Y,H-{r})*lte(pow(X-(W-{r}),2)+pow(Y-(H-{r}),2),{corner})+"
+        f"gte(X,{r})*lte(X,W-{r})+gte(Y,{r})*lte(Y,H-{r}),255,0)"
+    )
+
+
 def layout_filter(
     layout: str,
     w: int,
@@ -247,12 +291,15 @@ def layout_filter(
     facecam: tuple[int, int, int, int] | None,
     ratio: float = 0.45,
     bottom_input: int | None = None,
+    style: str = "plain",
+    card: dict | None = None,
 ) -> str:
     """Filter chain that turns any source frame into a 1080x1920 stream labelled [vout].
 
     `bottom_input` replaces the gameplay pane with another input (a looping b-roll
     file) for talking-only videos. Its audio is never mapped, so the clip keeps the
-    original voice.
+    original voice. `style="card"` puts the sharp facecam on a blurred pane with
+    rounded corners and a soft shadow.
     """
     if layout == "split":
         if not facecam:
@@ -262,6 +309,39 @@ def layout_filter(
             )
         x, y, cw, ch = facecam
         cam_h, main_h = split_heights(h, ratio)
+        if style == "card":
+            opts = card or {}
+            card_h = int(opts.get("card_h") or int(round(cam_h * 0.82)))
+            card_h = max(2, card_h - card_h % 2)
+            max_w = int(opts.get("max_w") or int(round(w * 0.75)))
+            max_w = max(2, max_w - max_w % 2)
+            radius = max(1, int(opts.get("radius", 14)))
+            blur = max(0, int(opts.get("blur", 30)))
+            mask = _rounded_mask(radius)
+            if bottom_input is None:
+                head = "[0:v]split=2[main][cam];[cam]split=2[cambg][camcard];"
+                main_src = "[main]"
+            else:
+                head = "[0:v]split=2[cambg][camcard];"
+                main_src = f"[{bottom_input}:v]"
+            return (
+                f"{head}"
+                f"[cambg]crop={cw}:{ch}:{x}:{y},"
+                f"scale={w}:{cam_h}:force_original_aspect_ratio=increase,"
+                f"crop={w}:{cam_h},boxblur={blur}:2,eq=brightness=-0.12:saturation=0.9[topbg];"
+                f"[camcard]crop={cw}:{ch}:{x}:{y},"
+                f"scale=w='trunc(min({max_w},{card_h}*iw/ih)/2)*2':h=-2,"
+                f"setsar=1,format=rgba,"
+                f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{mask}'[card];"
+                f"[card]split=2[card0][shadow0];"
+                f"[shadow0]lutrgb=r=0:g=0:b=0,"
+                f"boxblur=8:2:8:2:8:2,colorchannelmixer=aa=0.45[shadow];"
+                f"[topbg][shadow]overlay=(W-w)/2:(H-h)/2+6[topsh];"
+                f"[topsh][card0]overlay=(W-w)/2:(H-h)/2[top];"
+                f"{main_src}scale={w}:{main_h}:force_original_aspect_ratio=increase,"
+                f"crop={w}:{main_h},setsar=1,fps={fps}[game];"
+                f"[top][game]vstack=inputs=2,setsar=1,fps={fps}[vout]"
+            )
         if bottom_input is None:
             head, cam_src, main_src = "[0:v]split=2[main][cam];", "[cam]", "[main]"
         else:
@@ -535,22 +615,61 @@ def _read_wav(path: Path):
 WHISPER_MODEL = "base"
 PROBE_WAV = Path(__file__).resolve().parent / "data" / "probe-16k.wav"
 
-_MODEL = None
+# Whisper must transcribe, never translate: the clip has to carry the words the
+# streamer actually said. "auto" lets it detect the spoken language itself.
+LANGUAGES = ("auto", "hi", "ur", "en")
+# The caption pass gets a bigger model than the moment-finding pass: captions
+# are read on screen, while moments only need the gist.
+CLIP_MODEL_DEFAULT = "small"
+CLIP_MODELS = ("base", "small", "medium")
+DEFAULT_INITIAL_PROMPT = (
+    "Yeh ek Hinglish stream hai jisme Hindi, Urdu aur English mix bolte hain."
+)
 
 
-def _whisper(local_files_only: bool = False):
-    """Load (and cache) the whisper model. `local_files_only` blocks downloads."""
-    global _MODEL
-    if _MODEL is None:
+def clip_model(cfg) -> str:
+    """The per-clip caption model, validated against the accepted sizes."""
+    name = str(
+        cfg("transcribe.clip_model", CLIP_MODEL_DEFAULT) or CLIP_MODEL_DEFAULT
+    ).strip().lower()
+    if name not in CLIP_MODELS:
+        raise ValueError(
+            f"transcribe.clip_model must be one of: {', '.join(CLIP_MODELS)} "
+            f"(got {name!r})"
+        )
+    return name
+
+
+def transcribe_settings(cfg) -> tuple[str | None, str, str]:
+    """(language, initial_prompt, script) for this run: validated once, used by
+    both the Whisper call and the transcript cache key."""
+    language = str(cfg("transcribe.language", "auto") or "auto").strip().lower()
+    if language not in LANGUAGES:
+        raise ValueError(
+            f"transcribe.language must be one of: {', '.join(LANGUAGES)} (got {language!r})"
+        )
+    prompt = str(
+        cfg("transcribe.initial_prompt", DEFAULT_INITIAL_PROMPT) or ""
+    ).strip()
+    return (None if language == "auto" else language), prompt, captions.script_mode(cfg)
+
+
+_MODELS: dict[str, object] = {}
+
+
+def _whisper(local_files_only: bool = False, model_name: str | None = None):
+    """Load (and cache) a whisper model by name. `local_files_only` blocks downloads."""
+    name = model_name or WHISPER_MODEL
+    if name not in _MODELS:
         from faster_whisper import WhisperModel
 
-        _MODEL = WhisperModel(
-            WHISPER_MODEL,
+        _MODELS[name] = WhisperModel(
+            name,
             device="cpu",
             compute_type="int8",
             local_files_only=local_files_only,
         )
-    return _MODEL
+    return _MODELS[name]
 
 
 def model_cached() -> bool:
@@ -561,23 +680,44 @@ def model_cached() -> bool:
     return any(root.glob(f"models--*faster-whisper-{WHISPER_MODEL}*"))
 
 
-def transcribe(media: Path, local_files_only: bool = False) -> list[dict] | None:
-    """Word timings from speech, or None when faster-whisper is not installed."""
+def transcribe(
+    media: Path, local_files_only: bool = False, cfg=None, clip_pass: bool = False
+) -> list[dict] | None:
+    """Word timings from speech, or None when faster-whisper is not installed.
+
+    Always task="transcribe" (never translate), in the language config names,
+    with an initial prompt that asks Whisper to write the spoken mix as it is.
+    Words are romanised when captions.script says so.
+
+    `clip_pass` is the pass that makes the on-screen captions: it uses
+    transcribe.clip_model, beam_size=5 and no previous-text conditioning for
+    better per-word timings. The full-video pass keeps the base model.
+    """
+    if cfg is None:
+        language, initial_prompt, script = None, "", "original"
+        model_name = CLIP_MODEL_DEFAULT if clip_pass else WHISPER_MODEL
+    else:
+        language, initial_prompt, script = transcribe_settings(cfg)
+        model_name = clip_model(cfg) if clip_pass else WHISPER_MODEL
     try:
-        model = _whisper(local_files_only=local_files_only)
+        model = _whisper(local_files_only=local_files_only, model_name=model_name)
     except ImportError:
         return None
     samples = _read_wav(media)
     segments, _ = model.transcribe(
         samples if samples is not None else str(media),
+        task="transcribe",
+        language=language,
+        initial_prompt=initial_prompt or None,
         word_timestamps=True,
         vad_filter=True,
-        beam_size=1,
+        beam_size=5 if clip_pass else 1,
+        condition_on_previous_text=not clip_pass,
     )
     words: list[dict] = []
     for segment in segments:
         for word in segment.words or []:
-            text = (word.word or "").strip()
+            text = apply_script((word.word or "").strip(), script)
             if text:
                 words.append({"word": text, "start": float(word.start), "end": float(word.end)})
     return words
@@ -602,6 +742,7 @@ def transcription_probe(wav: Path | None = None, local_files_only: bool = False)
         samples = _read_wav(wav)
         segments, _ = model.transcribe(
             samples if samples is not None else str(wav),
+            task="transcribe",
             word_timestamps=True,
             vad_filter=False,
             beam_size=1,
@@ -657,7 +798,7 @@ def snap_to_sentence(
 
 
 def _padded_words(
-    source: Path, work: Path, index: int, start: float, duration: float
+    source: Path, work: Path, index: int, start: float, duration: float, cfg
 ) -> list[dict] | None:
     """Words around `start` in source time, so the nearest sentence start is visible.
 
@@ -669,7 +810,7 @@ def _padded_words(
         return []
     audio = work / f"snap_{index:02d}.wav"
     _extract_audio(source, pad_start, pad_end - pad_start, audio)
-    words = transcribe(audio)
+    words = transcribe(audio, cfg=cfg, clip_pass=True)
     if words is None:
         return None
     for word in words:
@@ -681,6 +822,7 @@ def _padded_words(
 # ---------------------------------------------------------------------------- hook
 
 HOOK_WORDS = 5
+HOOK_OPTIONS = 3
 
 # Words that carry no claim, so a hook may use them without them being spoken.
 STOPWORDS = {
@@ -775,45 +917,168 @@ def trim_to_hook_words(hook: str) -> str:
     return " ".join(t for t in tokens if t)
 
 
+def transcript_hook(transcript: str, words: int = HOOK_WORDS) -> str:
+    """A hook taken straight from the transcript: its first `words` words."""
+    tokens = [token for token in str(transcript or "").split() if token.strip()]
+    if not tokens:
+        return ""
+    return " ".join(tokens[:words]).rstrip(".,;:!?")
+
+
 def build_hook(words: list[dict] | None, cfg) -> str:
-    """A 5-word hook written from the clip transcript, or "" when it cannot be trusted."""
+    """Three LLM hook options; the first grounded one wins, else the transcript.
+
+    A clip is never left without a hook: if the model is unavailable, fails, or
+    returns nothing usable, the first five spoken words are used instead.
+    """
     if not bool(cfg("hook.enabled", True)):
         return ""
-    transcript = " ".join(str(w["word"]).strip() for w in words or []).strip()
+    script = captions.script_mode(cfg)
+    transcript = apply_script(
+        " ".join(str(w["word"]).strip() for w in words or []).strip(), script
+    )
     if not transcript:
         warn("hook skipped: no transcript to write it from")
         return ""
+    fallback = transcript_hook(transcript)
     if not llm.available(cfg):
-        warn("hook skipped: no LLM configured")
-        return ""
+        warn(f"hook: no LLM configured - using the transcript ({fallback!r})")
+        return fallback
     prompt = (
-        "You write the on-screen hook for a vertical YouTube Short cut from a longer video.\n"
+        "You write on-screen hooks for a vertical YouTube Short cut from a longer video.\n"
         f'Transcript: "{transcript[:1200]}"\n\n'
-        f"Write exactly {HOOK_WORDS} words that make someone stop scrolling. It must describe "
-        "what is actually said in the transcript: do not invent facts, numbers, names or "
-        "promises, and use the speaker's own words where you can. No emoji, no hashtags, "
-        "no quotes, no full stop.\n"
-        'Return ONLY JSON: {"hook": string}.'
+        f"Give {HOOK_OPTIONS} different hook options. Each option is at most {HOOK_WORDS} "
+        "words and makes someone stop scrolling. Use the transcript's language and style "
+        "exactly, in Roman letters if the transcript is Roman; never translate to English. "
+        "Only use words or ideas that appear in the transcript: do not invent facts, "
+        "numbers, names or promises. No emoji, no hashtags, no quotes, no full stop.\n"
+        'Return ONLY JSON: {"hooks": ["first option", "second option", "third option"]}.'
     )
     try:
-        data = llm.chat_json(prompt, cfg, max_tokens=300)
-        hook = trim_to_hook_words(" ".join(str(data.get("hook", "")).split()))
+        data = llm.chat_json(prompt, cfg, max_tokens=400)
+        options = data.get("hooks") if isinstance(data, dict) else None
+        if not isinstance(options, list):
+            options = [data.get("hook", "")] if isinstance(data, dict) else []
+        for option in options:
+            candidate = apply_script(
+                trim_to_hook_words(" ".join(str(option).split())), script
+            )
+            count = len(candidate.split())
+            if 1 <= count <= HOOK_WORDS and hook_grounded(candidate, transcript):
+                return candidate
+        warn("hook: no LLM option was grounded - using the transcript")
     except Exception as exc:  # noqa: BLE001 - a hook is never worth losing the clip
-        warn(f"hook skipped: LLM failed ({exc})")
-        return ""
-    count = len(hook.split())
-    if count != HOOK_WORDS:
-        warn(f"hook skipped: LLM returned {count} words, need {HOOK_WORDS} ({hook!r})")
-        return ""
-    if not hook_grounded(hook, transcript):
-        warn(f"hook skipped: {hook!r} is not grounded in the transcript")
-        return ""
-    return hook
+        warn(f"hook: LLM failed ({exc}) - using the transcript")
+    return fallback
+
+
+# ------------------------------------------------------------------- game check
+
+GAME_FRAME_POINTS = (0.2, 0.5, 0.8)
+GAME_PROMPT = (
+    "Look at this frame from a stream. Is a video game being played full screen "
+    "(streamer only in a small corner), or is it only a webcam, just chatting or a "
+    "starting-soon screen? Answer with JSON only: "
+    '{"game": true} if game footage is playing full screen, otherwise {"game": false}.'
+)
+
+
+def _game_frames(source: Path, start: float, length: float, work: Path, index: int) -> list[Path]:
+    """Three shrunken frames (20/50/80% of the clip) for the game check."""
+    frames: list[Path] = []
+    for slot, point in zip(("a", "b", "c"), GAME_FRAME_POINTS):
+        when = start + max(0.0, length) * point
+        out = work / f"game_{index:02d}_{slot}.jpg"
+        try:
+            ffmpeg(
+                [
+                    "-ss", f"{when:.3f}",
+                    "-i", str(source),
+                    "-frames:v", "1",
+                    "-vf", "scale=512:-2",
+                    "-q:v", "3",
+                    str(out),
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001 - a missing frame must not lose the clip
+            warn(f"game check: could not grab a frame at {when:.1f}s ({exc})")
+            continue
+        if out.exists() and out.stat().st_size:
+            frames.append(out)
+    return frames
+
+
+def game_votes(frames: list[Path], cfg) -> tuple[int, int] | None:
+    """(yes, no) votes from the model, or None when it could not answer."""
+    if not llm.available(cfg):
+        return None
+    yes = no = 0
+    for frame in frames:
+        try:
+            data = llm.chat_json(GAME_PROMPT, cfg, max_tokens=40, images=[frame])
+        except Exception as exc:  # noqa: BLE001 - one bad frame is not fatal
+            warn(f"game check: model failed on a frame ({exc})")
+            continue
+        value = data.get("game") if isinstance(data, dict) else None
+        if isinstance(value, str):
+            value = value.strip().lower() in ("true", "yes", "1")
+        if value is True:
+            yes += 1
+        elif value is False:
+            no += 1
+    return (yes, no) if yes + no else None
+
+
+def filter_game_moments(
+    moments: list[dict], source: Path, cfg, work: Path, require_game: bool | None = None
+) -> list[dict]:
+    """Keep only moments whose majority frames show actual game footage.
+
+    `require_game=False` skips the check for this run (the --no-game-check flag).
+    """
+    if not moments:
+        return moments
+    enabled = (
+        bool(cfg("moments.require_game", True)) if require_game is None else bool(require_game)
+    )
+    if not enabled:
+        return moments
+    if not llm.available(cfg):
+        warn("game check skipped: no LLM configured (keeping every planned moment)")
+        for number in range(1, len(moments) + 1):
+            log(f"moment {number}: kept (game check skipped)")
+        return moments
+
+    kept: list[dict] = []
+    for number, moment in enumerate(moments, start=1):
+        frames = _game_frames(
+            source,
+            float(moment["start"]),
+            float(moment.get("length") or 0.0),
+            work,
+            number,
+        )
+        if not frames:
+            warn(f"moment {number}: kept (game check skipped: no frames)")
+            kept.append(moment)
+            continue
+        votes = game_votes(frames, cfg)
+        if votes is None:
+            warn(f"moment {number}: kept (game check skipped: model unavailable)")
+            kept.append(moment)
+            continue
+        yes, no = votes
+        if yes > no:
+            log(f"moment {number}: kept (game footage {yes}/{yes + no})")
+            kept.append(moment)
+        else:
+            warn(f"moment {number}: dropped (game footage {yes}/{yes + no})")
+    return kept
 
 
 # ---------------------------------------------------------------- moment finding
 
-TRANSCRIPT_VERSION = 1
+TRANSCRIPT_VERSION = 2
 CHUNK_SECONDS = 600.0  # 10 minutes
 CHUNK_OVERLAP = 15.0  # words in the overlap are only kept once
 WINDOW_WORDS = 12000  # transcript words per LLM request
@@ -822,7 +1087,10 @@ MAX_WINDOWS = 12
 MOMENT_PROMPT = (
     "Find the 10 moments in this video most likely to go viral as a 30-60 second short. "
     "For each one give: start and end timestamp, a one-line reason, and a 5-word hook caption. "
-    "Sort from strongest to weakest. Return JSON only."
+    "Write the reason and the hook in the same language and style as the transcript "
+    "(Hinglish stays Hinglish, in whatever script it is written) - never translate to English. "
+    "Do not claim anything the clip does not show; do not invent facts, numbers, names or "
+    "promises. Sort from strongest to weakest. Return JSON only."
 )
 
 # Weight of each signal in the final ranking. Chat is optional, so the weights are
@@ -1145,14 +1413,29 @@ def slice_words(words: list[dict], start: float, length: float) -> list[dict]:
 # ------------------------------------------------------------------ transcript cache
 
 
-def _cache_key(source: Path) -> str:
+def _cache_key(source: Path, cfg) -> str:
     stat = source.stat()
-    raw = f"{source.resolve()}|{stat.st_size}|{int(stat.st_mtime)}|{WHISPER_MODEL}"
+    language, prompt, script = transcribe_settings(cfg)
+    # A transcript made with different Whisper settings is a different
+    # transcript: language, initial prompt and script are all part of the key,
+    # so an old English-style cache is never reused.
+    raw = "|".join(
+        [
+            str(source.resolve()),
+            str(stat.st_size),
+            str(int(stat.st_mtime)),
+            WHISPER_MODEL,
+            language or "auto",
+            prompt,
+            script,
+            clip_model(cfg),
+        ]
+    )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def transcript_cache_path(source: Path, cache_dir: Path) -> Path:
-    return cache_dir / f"transcript-{_cache_key(source)}.json"
+def transcript_cache_path(source: Path, cache_dir: Path, cfg) -> Path:
+    return cache_dir / f"transcript-{_cache_key(source, cfg)}.json"
 
 
 def load_transcript(path: Path) -> list[dict] | None:
@@ -1166,7 +1449,13 @@ def load_transcript(path: Path) -> list[dict] | None:
     return words if isinstance(words, list) and words else None
 
 
-def save_transcript(path: Path, source: Path, duration: float, words: list[dict]) -> None:
+def save_transcript(
+    path: Path,
+    source: Path,
+    duration: float,
+    words: list[dict],
+    settings: dict | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
@@ -1175,6 +1464,7 @@ def save_transcript(path: Path, source: Path, duration: float, words: list[dict]
                 "source": str(source),
                 "duration": round(float(duration), 3),
                 "model": WHISPER_MODEL,
+                "settings": settings or {},
                 "words": words,
             },
             ensure_ascii=False,
@@ -1195,7 +1485,7 @@ def transcribe_full(
 
     None means faster-whisper is not installed; [] means there is no audio.
     """
-    cache = transcript_cache_path(source, cache_dir)
+    cache = transcript_cache_path(source, cache_dir, cfg)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached = load_transcript(cache)
     if cached is not None:
@@ -1203,6 +1493,12 @@ def transcribe_full(
         return cached
     if duration <= 0:
         return []
+
+    language, initial_prompt, script = transcribe_settings(cfg)
+    log(
+        f"transcript settings: language={language or 'auto'}, script={script}"
+        + (", custom initial prompt" if initial_prompt != DEFAULT_INITIAL_PROMPT else "")
+    )
 
     chunk = max(30.0, float(chunk_seconds or cfg("moments.chunk_seconds", CHUNK_SECONDS)))
     gap = float(overlap if overlap is not None else cfg("moments.overlap_seconds", CHUNK_OVERLAP))
@@ -1226,7 +1522,7 @@ def transcribe_full(
         began = time.time()
         try:
             _extract_audio(source, chunk_start, chunk_end - chunk_start, audio)
-            part = transcribe(audio)
+            part = transcribe(audio, cfg=cfg)
         finally:
             audio.unlink(missing_ok=True)
         if part is None:
@@ -1245,7 +1541,17 @@ def transcribe_full(
 
     words.sort(key=lambda word: word["start"])
     if words:
-        save_transcript(cache, source, duration, words)
+        save_transcript(
+            cache,
+            source,
+            duration,
+            words,
+            {
+                "language": language or "auto",
+                "initial_prompt": initial_prompt,
+                "script": script,
+            },
+        )
         log(f"transcript cached: {cache} ({len(words)} words)")
     return words
 
@@ -1279,6 +1585,10 @@ def render_clip(
     subs: Path | None = None,
     bottom: Path | None = None,
     has_audio: bool = True,
+    watermark_image: Path | None = None,
+    watermark_placement=None,
+    sfx_effects: list[dict] | None = None,
+    cfg=None,
 ) -> None:
     """Encode one vertical clip from `source`.
 
@@ -1289,15 +1599,53 @@ def render_clip(
     # length on the *output* so the result is exactly `length` seconds. An
     # input -t on top of that drops the first frame after the seek and lands
     # one frame short.
+    from . import sfx as sfxmod
+    from . import watermark as watermarkmod
+
+    # Resolve every media input before ffmpeg runs with cwd=work: a relative
+    # path would otherwise be resolved against the work folder.
+    source = Path(source).expanduser().resolve()
+    out = Path(out).expanduser().resolve()
+    bottom = Path(bottom).expanduser().resolve() if bottom else None
+    if watermark_image is not None:
+        watermark_image = Path(watermark_image).expanduser().resolve()
+
     args = ["-ss", f"{start:.3f}", "-i", str(source)]
+    next_input = 1
     if bottom:
         # Loop the b-roll forever; the output -t below stops the render.
         args += ["-stream_loop", "-1", "-i", str(bottom)]
+        next_input = 2
+
     graph = chain
     video_label = "[vout]"
+    # The image watermark goes under the .ass burn, so captions always win.
+    if watermark_image is not None and watermark_placement is not None:
+        if cfg is None:
+            raise RuntimeError("render_clip needs cfg to draw an image watermark")
+        wm_inputs, wm_chain = watermarkmod.overlay_filter(
+            cfg, watermark_image, watermark_placement, base_label=video_label, input_index=next_input
+        )
+        args += wm_inputs
+        next_input += 1
+        graph = f"{graph};{wm_chain}"
+        video_label = "[vwm]"
+
     if subs is not None:
-        graph = f"{chain};[vout]ass={subs.name}[vcap]"
+        graph = f"{graph};{video_label}ass={subs.name}[vcap]"
         video_label = "[vcap]"
+
+    # Sound effects are mixed under the voice; the voice itself is never scaled.
+    audio_label = "0:a:0"
+    effects = sfx_effects or []
+    if has_audio and effects:
+        if cfg is None:
+            raise RuntimeError("render_clip needs cfg to mix sound effects")
+        sfx_inputs, sfx_chain = sfxmod.mix_graph(cfg, effects, "[vo]", next_input)
+        graph = f"{graph};[0:a]aresample=48000,aformat=channel_layouts=stereo[vo];{sfx_chain}"
+        args += sfx_inputs
+        audio_label = "[aout]"
+
     args += [
         "-filter_complex",
         graph,
@@ -1313,7 +1661,7 @@ def render_clip(
         "yuv420p",
     ]
     if has_audio:
-        args += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        args += ["-map", audio_label, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     # Absolute output: ffmpeg runs inside `work` so the .ass file can be
     # referenced by bare name, and a relative output would land there too -
     # then get deleted with the work folder.
@@ -1332,6 +1680,23 @@ def render_clip(
         raise RuntimeError(f"ffmpeg reported success but wrote no file: {out}")
 
 
+def save_layout_preview(video: Path, out_dir: Path, at: float = 0.0) -> Path:
+    """Save a frame of `video` as out/layout_preview.png, at `at` seconds."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / "layout_preview.png"
+    ffmpeg(["-ss", f"{max(0.0, float(at)):.3f}", "-i", str(video), "-frames:v", "1", str(dest)])
+    return dest
+
+
+def preview_timestamp(words: list[dict] | None, length: float) -> float:
+    """A time inside the first caption, so the layout preview shows one."""
+    if not words:
+        return 0.0
+    first = words[0]
+    at = (float(first["start"]) + float(first["end"])) / 2.0
+    return max(0.0, min(max(0.0, float(length) - 0.05), at))
+
+
 # ------------------------------------------------------------------------ metadata
 
 
@@ -1346,7 +1711,9 @@ def build_meta(
     hook: str = "",
 ) -> dict:
     """LLM title/description from the transcript, else something honest."""
-    transcript = " ".join(w["word"] for w in words or []).strip()
+    transcript = apply_script(
+        " ".join(w["word"] for w in words or []).strip(), captions.script_mode(cfg)
+    )
     fallback_title = f"{source.stem.replace('_', ' ')[:60]} - clip {index}"
 
     def with_credit(description: str) -> str:
@@ -1362,6 +1729,9 @@ def build_meta(
         prompt = (
             "Write metadata for a vertical YouTube Short cut from a longer video.\n"
             f'Transcript: "{transcript[:1200]}"\n\n'
+            "Keep the transcript's language and style exactly - if it is Hinglish, write "
+            "Hinglish; never translate to English. Do not claim anything the clip does not "
+            "show, and do not invent facts, numbers, names or promises.\n"
             "Return ONLY JSON: {\"title\": string (under 60 chars, curiosity driven, "
             "no emoji), \"description\": string (1-2 sentences then 3 hashtags then "
             "\"#Shorts\"), \"tags\": array of 8-12 lowercase keywords}."
@@ -1414,27 +1784,35 @@ def clip_video(
     split_ratio: float | None = None,
     bottom: str = "",
     do_captions: bool | None = None,
-    do_upload: bool = False,
-    privacy: str | None = None,
     keep_work: bool = False,
     source_url: str = "",
+    forced_hook: str = "",
+    style: str | None = None,
+    require_game: bool | None = None,
 ) -> list[dict]:
     if layout not in LAYOUTS + ("auto",):
         raise ValueError(f"layout must be one of auto, {', '.join(LAYOUTS)}")
     if min_len < 3 or max_len <= min_len:
         raise ValueError("need 3 <= --min < --max")
-    ratio = float(split_ratio if split_ratio is not None else cfg("split_ratio", 0.45))
+    style = style_settings(cfg, style)
+    if split_ratio is not None:
+        ratio = float(split_ratio)
+    elif style == "card":
+        ratio = float(cfg("layout.split_ratio", 0.35))
+    else:
+        # plain is the previous look, so it keeps the old top-level ratio.
+        ratio = float(cfg("split_ratio", 0.45))
     if not 0.25 <= ratio <= 0.75:
         raise ValueError("split_ratio must be between 0.25 and 0.75 (0.45 = 45% creator pane)")
-    bottom_path = Path(bottom) if bottom else None
+    bottom_path = Path(bottom).expanduser().resolve() if bottom else None
     if bottom_path and not bottom_path.exists():
         raise FileNotFoundError(f"no such --bottom video: {bottom_path}")
     if bottom_path and layout in ("crop", "pad"):
         raise ValueError("--bottom needs --layout split (or auto): the b-roll replaces the game pane")
 
-    # The allow-list check happens before anything touches the file.
+    # Optional channel metadata (credit, source url, facecam). Never a gate.
     allowed = sources.resolve(cfg, channel)
-    log(f"source allowed: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+    log(f"channel: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
     if allowed.notes:
         log(f"  campaign rules: {allowed.notes}")
 
@@ -1442,10 +1820,12 @@ def clip_video(
     if count <= 0:
         raise ValueError("clips_per_video must be at least 1")
     if do_captions is None:
-        do_captions = bool(cfg("captions", True))
+        do_captions = captions.enabled(cfg)
+    caption_position = captions.position_mode(cfg)
+    script = captions.script_mode(cfg)
     facecam = facecam or allowed.facecam
 
-    source = Path(source)
+    source = Path(source).expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(f"no such video: {source}")
 
@@ -1512,6 +1892,11 @@ def clip_video(
         )
     if layout != "split" and explicit:
         warn("--facecam is ignored unless --layout split")
+    if style == "card" and layout != "split":
+        warn("layout.style=card needs a facecam split - rendering the plain layout instead")
+        effective_style = "plain"
+    else:
+        effective_style = style
 
     series = loudness_series(source) if info["has_audio"] else []
     if info["has_audio"] and not series:
@@ -1559,6 +1944,12 @@ def clip_video(
         warn("nothing to cut")
         return []
 
+    # Keep only moments that show actual game footage (majority of 3 frames).
+    moments = filter_game_moments(moments, source, cfg, work, require_game)
+    if not moments:
+        warn("nothing to cut: no planned moment shows game footage")
+        return []
+
     log(f"planned {len(moments)} clip(s):")
     for number, moment in enumerate(moments, start=1):
         log(
@@ -1570,14 +1961,31 @@ def clip_video(
     w = int(cfg("video.width", 1080))
     h = int(cfg("video.height", 1920))
     fps = int(cfg("video.fps", 30))
-    chain = layout_filter(layout, w, h, fps, box, ratio, 1 if bottom_path else None)
+    card = (
+        card_settings(cfg, w, h, ratio)
+        if effective_style == "card" and layout == "split"
+        else None
+    )
+    chain = layout_filter(
+        layout,
+        w,
+        h,
+        fps,
+        box,
+        ratio,
+        1 if bottom_path else None,
+        style=effective_style,
+        card=card,
+    )
+    log(f"layout style: {effective_style}")
     if bottom_path:
         log(f"bottom pane: {bottom_path.name} (looped, muted)")
 
     # In split mode captions sit on the boundary between the two panes, which is
-    # exactly where the reference style puts them.
+    # exactly where the reference style puts them (captions.position can move
+    # them back to the bottom instead).
     seam = float(split_heights(h, ratio)[0]) if layout == "split" else None
-    if seam is not None and do_captions:
+    if seam is not None and do_captions and caption_position == "seam":
         log(f"captions centred on the pane seam (y={seam:.0f})")
 
     # Attribution is part of the deal, not an option: it goes in the frame and in
@@ -1593,6 +2001,18 @@ def clip_video(
         )
     hook_enabled = bool(cfg("hook.enabled", True))
 
+    # Watermark (text goes in the .ass, an image is overlaid) and the effect pool.
+    from . import sfx as sfxmod
+    from . import watermark as watermarkmod
+
+    wm = watermarkmod.settings(cfg)
+    wm_ass = (
+        {"text": wm.text, "size": wm.size, "opacity": wm.opacity, "position": wm.position}
+        if wm.enabled and wm.text
+        else None
+    )
+    sfx_files = sfxmod.files(cfg) if sfxmod.enabled(cfg) else []
+
     whisper_ready = True
     results: list[dict] = []
     for index, moment in enumerate(moments, start=1):
@@ -1604,7 +2024,7 @@ def clip_video(
             try:
                 around = transcript
                 if around is None:
-                    around = _padded_words(source, work, index, start, info["duration"])
+                    around = _padded_words(source, work, index, start, info["duration"], cfg)
                 if around is None:
                     whisper_ready = False
                     warn(
@@ -1634,46 +2054,67 @@ def clip_video(
         words: list[dict] | None = None
         subs: Path | None = None
         if info["has_audio"] and whisper_ready and (do_captions or hook_enabled):
-            if transcript:
-                # The full transcript is already on disk; slice it instead of
-                # transcribing the same audio a second time.
-                words = slice_words(transcript, start, length)
-                if not words:
-                    warn(f"clip {index}: no speech found in this window")
-            else:
-                audio = work / f"seg_{index:02d}.wav"
-                try:
-                    _extract_audio(source, start, length, audio)
-                    words = transcribe(audio)
-                    if words is None:
-                        whisper_ready = False
-                        warn(
-                            "transcription skipped: faster-whisper is not installed "
-                            "(pip install faster-whisper; --captions off + hook.enabled=false skips it)"
-                        )
-                    elif not words:
-                        warn(f"clip {index}: no speech found")
-                except Exception as exc:  # noqa: BLE001 - captions must not kill the clip
-                    warn(f"clip {index}: transcription failed ({exc})")
+            # Captions get their own per-clip pass with the caption model: the
+            # full-video transcript is good enough to find moments, but the
+            # on-screen words need better timings.
+            audio = work / f"seg_{index:02d}.wav"
+            try:
+                _extract_audio(source, start, length, audio)
+                words = transcribe(audio, cfg=cfg, clip_pass=True)
+                if words is None:
+                    whisper_ready = False
+                    warn(
+                        "transcription skipped: faster-whisper is not installed "
+                        "(pip install faster-whisper; --captions off + hook.enabled=false skips it)"
+                    )
+                elif not words:
+                    warn(f"clip {index}: no speech found")
+            except Exception as exc:  # noqa: BLE001 - captions must not kill the clip
+                warn(f"clip {index}: transcription failed ({exc})")
 
         # The moment finder already wrote a hook; use it when it passes the same
         # 5-word + grounded checks, and only ask the LLM again when it does not.
         hook = ""
-        planned = str(moment.get("hook") or "").strip()
-        if planned and hook_enabled and words:
-            said = " ".join(str(word["word"]) for word in words)
-            candidate = trim_to_hook_words(planned)
-            if len(candidate.split()) == HOOK_WORDS and hook_grounded(candidate, said):
-                hook = candidate
-                log(f'clip {index}: hook (planned): "{hook}"')
-        if not hook and hook_enabled:
-            hook = build_hook(words, cfg)
-            if hook:
-                log(f'clip {index}: hook: "{hook}"')
+        if forced_hook.strip():
+            hook = apply_script(" ".join(forced_hook.split()), script)
+            log(f'clip {index}: hook (forced): "{hook}"')
+        else:
+            planned = str(moment.get("hook") or "").strip()
+            if planned and hook_enabled and words:
+                said = " ".join(str(word["word"]) for word in words)
+                candidate = apply_script(trim_to_hook_words(planned), script)
+                if len(candidate.split()) == HOOK_WORDS and hook_grounded(candidate, said):
+                    hook = candidate
+                    log(f'clip {index}: hook (planned): "{hook}"')
+            if not hook and hook_enabled:
+                hook = build_hook(words, cfg)
+                if hook:
+                    log(f'clip {index}: hook: "{hook}"')
+
+        wm_image = None
+        wm_placement = None
+        if wm.enabled and wm.image:
+            wm_placement = watermarkmod.spot_for(
+                cfg,
+                w,
+                h,
+                seam=seam,
+                hook_on=bool(hook),
+                caption_on=do_captions,
+                credit_on=bool(credit_text),
+            )
+            wm_image = wm.image
+
+        effects = sfxmod.choose(
+            cfg,
+            sfx_files,
+            [(when, 1.0) for when in sfxmod.peak_times(series, start, length, sfxmod.max_per_clip(cfg))],
+            hook=bool(hook),
+        )
 
         # The credit is burned in even with --captions off; that flag only turns
         # off the karaoke lines.
-        if words or hook or credit_text:
+        if words or hook or credit_text or wm_ass:
             subs = captions.build_ass(
                 words if do_captions else [],
                 work / f"subs_{index:02d}.ass",
@@ -1682,6 +2123,7 @@ def clip_video(
                 hook=hook,
                 credit=credit_text,
                 duration=length,
+                watermark=wm_ass,
             )
 
         out = out_dir / f"{stamp}-{slugify(source.stem, 36)}-clip{index}.mp4"
@@ -1695,7 +2137,19 @@ def clip_video(
             subs=subs,
             bottom=bottom_path,
             has_audio=info["has_audio"],
+            watermark_image=wm_image,
+            watermark_placement=wm_placement,
+            sfx_effects=effects,
+            cfg=cfg,
         )
+
+        if index == 1:
+            try:
+                at = preview_timestamp(words, length) if do_captions else 0.0
+                preview_path = save_layout_preview(out, out_dir, at=at)
+                log(f"layout preview: {preview_path}")
+            except Exception as exc:  # noqa: BLE001 - a preview must not lose the clip
+                warn(f"could not save the layout preview ({exc})")
 
         meta = build_meta(
             source,
@@ -1714,6 +2168,7 @@ def clip_video(
                 "source": str(source),
                 "start": round(start, 2),
                 "layout": layout,
+                "style": effective_style,
                 "clip_index": index,
                 "score": round(float(moment.get("score") or 0.0), 4),
                 "reason": str(moment.get("reason") or ""),
@@ -1728,6 +2183,8 @@ def clip_video(
                 "captions": do_captions,
                 "hook_enabled": hook_enabled,
                 "bottom": str(bottom_path) if bottom_path else "",
+                "watermark": wm.mode,
+                "sfx_count": len(effects),
             }
         )
         (out_dir / f"{out.stem}.json").write_text(
@@ -1735,15 +2192,16 @@ def clip_video(
         )
         log(f"clip {index}/{len(moments)}: {start:.1f}s +{length:.1f}s [{layout}] -> {out.name}")
 
-        # Everything goes through the approval queue. A clip is only published by
-        # `queue publish`, after approval, so --upload here cannot bypass the gate.
-        try:
-            queue.enqueue(cfg, out, meta)
-        except Exception as exc:  # noqa: BLE001 - a full queue must not lose the clip
-            warn(f"could not queue {out.name}: {exc}")
-            warn(f"the clip was kept at {out}")
-        if do_upload:
-            warn("--upload is ignored for clips: approve it, then run `run.py queue publish <id>`")
+        # One line per clip: how much of the spoken time actually has a caption.
+        if do_captions:
+            coverage = captions.caption_coverage(subs, words or [])
+            summary = f"clip {index}: captions cover {coverage:.1f}% of speech seconds"
+            if coverage < 70.0:
+                warn(summary + " (under 70%)")
+            else:
+                log(summary)
+        else:
+            log(f"clip {index}: captions off (0.0% of speech seconds)")
 
         results.append(meta)
 

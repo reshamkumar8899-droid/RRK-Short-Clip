@@ -1,8 +1,8 @@
 """Reasons a finished video must not be published.
 
 These are the placeholder guards that used to live inline in `make.py`. They are
-here so `make`, the queue and the YouTube publisher all apply the same rule -
-a video that says so in its own metadata is not fit for the public feed.
+here so `make` and the YouTube publisher all apply the same rule - a video that
+says so in its own metadata is not fit for the public feed.
 """
 
 from __future__ import annotations

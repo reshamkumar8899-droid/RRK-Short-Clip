@@ -4,10 +4,9 @@
 sidecar, rebuilds the same window from the same source with a new layout or
 split ratio, and writes a NEW file next to the original (`...-v2.mp4`).
 
-Three rules make it safe:
+Rules:
 
 - the original file is never overwritten, only a new version is added;
-- only channels still in `allowed_sources` may be rerendered, same gate as clip;
 - nothing network-shaped runs: no moment picking, no new hook, no metadata call.
   The cached transcript is reused, and the hook/credit/description are copied
   from the original sidecar.
@@ -29,7 +28,7 @@ REQUIRED_FIELDS = {
     "source": "the source video path",
     "start": "where the clip starts in the source",
     "duration": "how long the clip is",
-    "channel": "the streamer, so the allow-list can be re-checked",
+    "channel": "the streamer name",
     "layout": "crop / pad / split",
     "facecam": "the webcam box (may be empty for crop/pad)",
     "split_ratio": "the creator/game pane split",
@@ -43,18 +42,8 @@ class RerenderError(RuntimeError):
 
 
 def _known_videos(cfg, out_dir: Path) -> list[Path]:
-    """Every clip we know about: in `out/` and in every queue status folder.
-
-    Clips move to `queue/pending/` as soon as they are rendered, so a rerender must
-    look in both places or it would not find the clip it was asked to rebuild.
-    """
-    found = [p for p in out_dir.glob("*.mp4") if p.is_file()]
-    root = cfg.dir("paths.queue", "queue")
-    for status in ("pending", "approved", "rejected", "uploaded", "superseded"):
-        folder = root / status
-        if folder.is_dir():
-            found.extend(p for p in folder.glob("*.mp4") if p.is_file())
-    return found
+    """Every clip in `out/`."""
+    return [p for p in out_dir.glob("*.mp4") if p.is_file()]
 
 
 def find_clip(cfg, out_dir: Path, clip_id: str) -> tuple[Path, Path]:
@@ -74,7 +63,7 @@ def find_clip(cfg, out_dir: Path, clip_id: str) -> tuple[Path, Path]:
 
     videos = sorted(_known_videos(cfg, out_dir))
     if not videos:
-        raise RerenderError(f"no clips found in {out_dir} or the queue - run `run.py clip` first")
+        raise RerenderError(f"no clips found in {out_dir} - run `run.py clip` first")
 
     stems = [p.stem for p in videos]
     if wanted in stems:
@@ -124,20 +113,11 @@ def load_sidecar(path: Path) -> dict:
 
 
 def versioned_path(video: Path, cfg=None) -> Path:
-    """`X.mp4` -> `X-v2.mp4`, then `-v3`, ... Never returns an existing path.
-
-    When `cfg` is given the queue is searched as well, so a version number that is
-    already sitting in `queue/superseded/` is not reused.
-    """
-    taken = set()
+    """`X.mp4` -> `X-v2.mp4`, then `-v3`, ... Never returns an existing path."""
     for number in range(2, 200):
         candidate = video.with_name(f"{video.stem}-v{number}{video.suffix}")
         if not candidate.exists() and not candidate.with_suffix(".json").exists():
-            if cfg is None:
-                return candidate
-            taken.add(candidate.name)
-            if not any(p.name == candidate.name for p in _known_videos(cfg, video.parent)):
-                return candidate
+            return candidate
     raise RerenderError("could not find a free version number for this clip")
 
 
@@ -166,16 +146,16 @@ def rerender(
     meta = load_sidecar(sidecar)
     log(f"rerendering {video.name}")
 
-    source = Path(str(meta["source"]))
+    source = Path(str(meta["source"])).expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(
             f"the source video is gone: {source}\n"
             "The sidecar points at it, so it must stay where it is to rerender."
         )
 
-    # Same gate as `clip`: no allow-list entry, no rerender.
+    # Same metadata lookup as `clip`; unlisted channels get a default credit.
     allowed = sources.resolve(cfg, str(meta["channel"]))
-    log(f"source allowed: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+    log(f"channel: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
 
     info = clipmod.probe(source)
     if info["duration"] <= 0:
@@ -225,7 +205,7 @@ def rerender(
     hook = "" if no_hook else str(meta["hook"] or "")
     credit_text = str(meta["credit"] or allowed.credit or "").strip()
     bottom_text = str(meta.get("bottom") or "")
-    bottom_path = Path(bottom_text) if bottom_text else None
+    bottom_path = Path(bottom_text).expanduser().resolve() if bottom_text else None
     if bottom_path and not bottom_path.exists():
         warn(f"the recorded --bottom video is gone ({bottom_path}); rendering without it")
         bottom_path = None
@@ -235,7 +215,7 @@ def rerender(
 
     # ---- transcript: cached only. No transcription, no moments, no Gemini.
     cache_dir = cfg.dir("paths.work", "work") / "cache"
-    cache_path = clipmod.transcript_cache_path(source, cache_dir)
+    cache_path = clipmod.transcript_cache_path(source, cache_dir, cfg)
     transcript = clipmod.load_transcript(cache_path)
     if transcript is None:
         warn(
@@ -250,15 +230,57 @@ def rerender(
     w = int(cfg("video.width", 1080))
     h = int(cfg("video.height", 1920))
     fps = int(cfg("video.fps", 30))
-    chain = clipmod.layout_filter(layout, w, h, fps, box, ratio, 1 if bottom_path else None)
+    style = str(meta.get("style") or "plain").strip().lower()
+    if style not in clipmod.STYLES:
+        warn(f"unknown layout style {style!r} in the sidecar - using plain")
+        style = "plain"
+    card = (
+        clipmod.card_settings(cfg, w, h, ratio)
+        if style == "card" and layout == "split"
+        else None
+    )
+    chain = clipmod.layout_filter(
+        layout, w, h, fps, box, ratio, 1 if bottom_path else None, style=style, card=card
+    )
     seam = float(clipmod.split_heights(h, ratio)[0]) if layout == "split" else None
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     work = cfg.dir("paths.work", "work") / f"{stamp}-rerender-{video.stem[:40]}"
     work.mkdir(parents=True, exist_ok=True)
 
+    # The watermark and effects are rebuilt from config, so a rerender matches a
+    # fresh clip instead of quietly dropping them.
+    from . import sfx as sfxmod
+    from . import watermark as watermarkmod
+
+    wm = watermarkmod.settings(cfg)
+    wm_ass = (
+        {"text": wm.text, "size": wm.size, "opacity": wm.opacity, "position": wm.position}
+        if wm.enabled and wm.text
+        else None
+    )
+    wm_image = None
+    wm_placement = None
+    if wm.enabled and wm.image:
+        wm_placement = watermarkmod.spot_for(
+            cfg,
+            w,
+            h,
+            seam=seam,
+            hook_on=bool(hook),
+            caption_on=do_captions,
+            credit_on=bool(credit_text),
+        )
+        wm_image = wm.image
+    effects = sfxmod.choose(
+        cfg,
+        sfxmod.files(cfg) if sfxmod.enabled(cfg) else [],
+        [],
+        hook=bool(hook),
+    )
+
     subs = None
-    if words or hook or credit_text:
+    if words or hook or credit_text or wm_ass:
         subs = captions.build_ass(
             words if do_captions else [],
             work / "subs.ass",
@@ -267,6 +289,7 @@ def rerender(
             hook=hook,
             credit=credit_text,
             duration=length,
+            watermark=wm_ass,
         )
 
     out = versioned_path(video, cfg)
@@ -280,6 +303,10 @@ def rerender(
         subs=subs,
         bottom=bottom_path,
         has_audio=info["has_audio"],
+        watermark_image=wm_image,
+        watermark_placement=wm_placement,
+        sfx_effects=effects,
+        cfg=cfg,
     )
 
     after = {
@@ -288,6 +315,7 @@ def rerender(
         "split_ratio": ratio,
         "hook": hook,
         "captions": do_captions,
+        "style": style,
     }
     new_meta = dict(meta)
     new_meta.update(after)
@@ -306,15 +334,7 @@ def rerender(
         json.dumps(new_meta, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     log(f"rerendered -> {out.name}")
-
-    # The new version becomes pending, and the version it replaces is retired so
-    # two versions of one clip can never both be approved.
-    from . import queue as queuemod
-
-    queued = queuemod.enqueue(cfg, out, new_meta, supersedes=video.stem)
-    queuemod.supersede(cfg, video.stem, out.stem)
-    # The clip now lives in the queue, so report where it actually is.
-    new_meta["file"] = str(queued)
+    new_meta["file"] = str(out)
 
     shutil.rmtree(work, ignore_errors=True)
     return new_meta

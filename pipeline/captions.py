@@ -14,7 +14,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .translit import apply_script, script_of
 from .util import warn
+
+SCRIPTS = ("roman", "original")
+POSITIONS = ("seam", "bottom")
+MIN_SIDE_MARGIN = 60  # captions never run closer to the edge than this
+MAX_LINES = 2  # a caption block is at most two lines
 
 # WrapStyle 0 wraps at spaces inside the margins. WrapStyle 2 (what this used to
 # be) never wraps, so a long line simply ran off the frame.
@@ -37,12 +43,62 @@ CAP_STYLE = "Style: Cap,{font},{size},{active},{pending},&H00000000,&H00000000,-
 HOOKBOX_STYLE = "Style: HookBox,{font},20,&H00000000,&H00000000,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1"
 HOOK_STYLE = "Style: Hook,{font},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,{outline},0,5,0,0,0,1"
 CREDIT_STYLE = "Style: Credit,{font},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,0,0,0,1"
+# Layer -1 puts it under every other overlay; size and position come per event.
+WATERMARK_STYLE = "Style: Watermark,{font},20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1"
 
 MAX_WORDS = 4  # spec: 1-4 words on screen at a time
 MIN_SIZE = 56  # never shrink below this; past it the text stops reading on a phone
+GAP_FILL_SECONDS = 1.2  # a pause shorter than this keeps the previous line visible
 
 HOOK_MIN_TOP = 150  # the phone UI covers roughly the top 150px
 HOOK_MIN_SIZE = 44
+
+
+def enabled(cfg) -> bool:
+    """The captions toggle, accepting both the old boolean and the new object."""
+    value = cfg("captions", True)
+    if isinstance(value, dict):
+        return bool(value.get("enabled", True))
+    return bool(value)
+
+
+def script_mode(cfg) -> str:
+    """'roman' (default) or 'original', from captions.script."""
+    value = cfg("captions", True)
+    mode = str(value.get("script", "roman") if isinstance(value, dict) else "roman")
+    mode = mode.strip().lower() or "roman"
+    if mode not in SCRIPTS:
+        raise ValueError(
+            f"captions.script must be one of: {', '.join(SCRIPTS)} (got {mode!r})"
+        )
+    return mode
+
+
+def position_mode(cfg) -> str:
+    """'seam' (default: between the panes) or 'bottom' (the old lower third)."""
+    value = cfg("captions", True)
+    mode = str(value.get("position", "seam") if isinstance(value, dict) else "seam")
+    mode = mode.strip().lower() or "seam"
+    if mode not in POSITIONS:
+        raise ValueError(
+            f"captions.position must be one of: {', '.join(POSITIONS)} (got {mode!r})"
+        )
+    return mode
+
+
+def _font_for(cfg, *texts: str) -> str:
+    """A font that can actually draw the script the captions are written in.
+
+    Arial Black has no Devanagari/Urdu glyphs, so 'original' transcripts pick a
+    script-capable system font instead. Both names are configurable.
+    """
+    combined = " ".join(str(text or "") for text in texts)
+    kind = script_of(combined)
+    if kind == "devanagari":
+        return str(cfg("caption.font_devanagari", "Nirmala UI"))
+    if kind == "arabic":
+        return str(cfg("caption.font_arabic", "Urdu Typesetting"))
+    return str(cfg("caption.font", "Arial Black"))
 
 
 def _ts(seconds: float) -> str:
@@ -74,11 +130,15 @@ def _chunks(words: list[dict], per_line: int, max_gap: float = 0.7) -> list[list
 
 
 def _est_width(text: str, size: int) -> float:
-    """Rough Arial Black advance widths - enough to keep text inside the frame."""
+    """Rough advance widths - enough to keep text inside the frame."""
     width = 0.0
     for ch in text:
         if ch == " " or ch in ",.'!|:;":
             width += 0.30
+        elif ord(ch) > 127:
+            # Devanagari, Arabic and other non-Latin glyphs are wider than the
+            # Latin average; over-estimating only shrinks the line slightly.
+            width += 1.00
         elif ch.isupper() or ch.isdigit():
             width += 0.72
         else:
@@ -92,6 +152,35 @@ def _fit_size(text: str, size: int, avail: int, floor: int = MIN_SIZE) -> int:
     if est <= avail or est <= 0:
         return size
     return max(min(floor, size), int(size * avail / est))
+
+
+def _wrap_caption(
+    group: list[dict], size: int, avail: int, floor: int = MIN_SIZE
+) -> tuple[list[list[dict]], int]:
+    """Split one caption group into at most two lines, with a size that fits."""
+    texts = [str(word.get("word", "")).strip() for word in group]
+    plain = " ".join(text for text in texts if text)
+    line_size = _fit_size(plain, size, avail, floor)
+    if _est_width(plain, line_size) <= avail * 1.02 or len(group) < 2:
+        return [list(group)], line_size
+
+    best = None
+    for cut in range(1, len(group)):
+        first = " ".join(text for text in texts[:cut] if text)
+        second = " ".join(text for text in texts[cut:] if text)
+        fit = min(
+            _fit_size(first, size, avail, floor),
+            _fit_size(second, size, avail, floor),
+            size,
+        )
+        # Prefer the largest readable text, then the most balanced break.
+        rank = (fit, -abs(cut - len(group) / 2))
+        if best is None or rank > best[0]:
+            best = (rank, cut, fit)
+
+    assert best is not None
+    _, cut, fit = best
+    return [list(group[:cut]), list(group[cut:])], fit
 
 
 def seam_anchor(width: int, seam: float) -> str:
@@ -162,21 +251,34 @@ def build_ass(
     hook: str = "",
     credit: str = "",
     duration: float | None = None,
+    watermark: dict | None = None,
 ) -> Path | None:
-    """Write karaoke .ass plus the hook and credit. `seam` is the pane boundary y."""
-    if not words and not hook and not credit:
+    """Write karaoke .ass plus the hook, credit and watermark. `seam` is the pane boundary y."""
+    words = words or []
+    if not words and not hook and not credit and not watermark:
         warn("no word timings (silent fallback) -> skipping captions")
         return None
+
+    # Roman mode converts Devanagari/Urdu at render time too, so a transcript
+    # from an older cache cannot slip native script onto the screen.
+    script = script_mode(cfg)
+    words = [
+        {**word, "word": apply_script(word.get("word", ""), script)} for word in words
+    ]
+    hook = apply_script(hook, script) if hook else hook
 
     per_line = min(MAX_WORDS, max(1, int(cfg("words_per_caption", 4))))
     w = int(cfg("video.width", 1080))
     h = int(cfg("video.height", 1920))
-    font = cfg("caption.font", "Arial Black")
+    font = _font_for(cfg, hook, *[str(word.get("word") or "") for word in words])
     size = int(cfg("caption.size", 88))
-    marginl = int(cfg("caption.margin_l", 90))
-    marginr = int(cfg("caption.margin_r", 90))
+    marginl = max(MIN_SIDE_MARGIN, int(cfg("caption.margin_l", 90)))
+    marginr = max(MIN_SIDE_MARGIN, int(cfg("caption.margin_r", 90)))
     marginv = int(cfg("caption.margin_v", 420))
-    anchor = "" if seam is None else seam_anchor(w, seam)
+    # "seam" puts the block on the pane boundary; "bottom" keeps the old
+    # lower-third position. The hook and credit are unaffected.
+    position = position_mode(cfg)
+    anchor = "" if seam is None or position != "seam" else seam_anchor(w, seam)
     avail = max(120, w - marginl - marginr)
 
     styles = [
@@ -230,7 +332,7 @@ def build_ass(
         y = h - int(cfg("credit.margin_v", 320))
         styles.append(
             CREDIT_STYLE.format(
-                font=font,
+                font=_font_for(cfg, credit),
                 size=int(cfg("credit.size", 34)),
                 outline=int(cfg("credit.outline", 3)),
             )
@@ -240,35 +342,137 @@ def build_ass(
             f"{{\\an2\\pos({w // 2},{y})}}{_esc(text)}"
         )
 
+    # ---- watermark: layer -1, so the hook/captions/credit always paint over it
+    if watermark:
+        from . import watermark as watermarkmod
+
+        text = str(watermark.get("text") or "").strip()
+        if text:
+            wm_size = int(watermark.get("size", 28))
+            bw, bh = watermarkmod.text_box(text, wm_size)
+            bands = watermarkmod.reserved_bands(
+                w,
+                h,
+                cfg,
+                seam=seam,
+                hook_on=bool(hook),
+                caption_on=True,
+                credit_on=bool(credit),
+                caption_size=size,
+            )
+            spot = watermarkmod.place(w, h, bw, bh, str(watermark.get("position", "top-right")), bands)
+            if spot.w:
+                styles.append(WATERMARK_STYLE.format(font=_font_for(cfg, text)))
+                end = float(duration) if duration else (max(word["end"] for word in words) + 1.0)
+                opacity = float(watermark.get("opacity", 0.6))
+                cx, cy = spot.x + spot.w // 2, spot.y + spot.h // 2
+                events.append(
+                    f"Dialogue: -1,{_ts(0)},{_ts(end)},Watermark,,0,0,0,,"
+                    f"{{\\an5\\pos({cx},{cy})\\fs{int(watermark.get('size', 28))}"
+                    f"\\alpha{watermarkmod.alpha(opacity)}}}{_esc(text)}"
+                )
+
     # ---- karaoke captions
-    for group in _chunks(words, per_line):
+    groups = _chunks(words, per_line)
+    fill_gaps = bool(cfg("captions.fill_gaps", True))
+    for group_index, group in enumerate(groups):
         start = group[0]["start"]
-        plain = " ".join(str(word["word"]).strip() for word in group if str(word["word"]).strip())
-        line_size = _fit_size(plain, size, avail)
-        pieces = []
-        for index, word in enumerate(group):
-            # \kf only advances while it is counting, so the silent gap before the
-            # next word has to live inside the current word's timing. Otherwise the
-            # highlight runs ahead of the voice inside every line.
-            if index + 1 < len(group):
-                span = group[index + 1]["start"] - word["start"]
-            else:
-                span = word["end"] - word["start"]
-            centis = max(3, int(round(span * 100)))
-            text = _esc(word["word"])
-            if not text:
-                continue
-            pieces.append(f"{{\\kf{centis}}}{text} ")
-        if not pieces:
+        wrapped, line_size = _wrap_caption(group, size, avail)
+        piece_lines: list[str] = []
+        for line in wrapped:
+            pieces = []
+            for index, word in enumerate(line):
+                # \kf only advances while it is counting, so the silent gap before
+                # the next word has to live inside the current word's timing.
+                if index + 1 < len(line):
+                    span = line[index + 1]["start"] - word["start"]
+                else:
+                    span = word["end"] - word["start"]
+                centis = max(3, int(round(span * 100)))
+                text = _esc(word["word"])
+                if not text:
+                    continue
+                pieces.append(f"{{\\kf{centis}}}{text} ")
+            if pieces:
+                piece_lines.append("".join(pieces).strip())
+        if not piece_lines:
             continue
         end = group[-1]["end"] + 0.18
+        if fill_gaps and group_index + 1 < len(groups):
+            next_start = groups[group_index + 1][0]["start"]
+            # A short pause should hold the previous line, not blank the screen.
+            if 0.0 <= next_start - group[-1]["end"] < GAP_FILL_SECONDS:
+                end = next_start
         fit = "" if line_size == size else f"\\fs{line_size}"
+        body = "\\N".join(piece_lines[:MAX_LINES])
         events.append(
             f"Dialogue: 0,{_ts(start)},{_ts(end)},Cap,,0,0,0,,"
-            f"{{\\fad(50,50){fit}{anchor}}}{''.join(pieces).strip()}"
+            f"{{\\fad(50,50){fit}{anchor}}}{body}"
         )
 
     lines = [HEADER.format(w=w, h=h, styles="\n".join(styles))]
     lines.extend(events)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
+
+
+def _merge_spans(spans) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for begin, end in sorted((float(a), float(b)) for a, b in spans if b > a):
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((begin, end))
+    return merged
+
+
+def _span_total(spans: list[tuple[float, float]]) -> float:
+    return sum(end - begin for begin, end in spans)
+
+
+def _ass_time(text: str) -> float:
+    hours, minutes, seconds = text.strip().split(":")
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def caption_spans(path: Path | None) -> list[tuple[float, float]]:
+    """The on-screen caption intervals written into an .ass file (layer 0 only)."""
+    if not path or not Path(path).exists():
+        return []
+    spans: list[tuple[float, float]] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.startswith("Dialogue: 0,"):
+            continue
+        fields = line.split(",")
+        if len(fields) >= 3:
+            try:
+                spans.append((_ass_time(fields[1]), _ass_time(fields[2])))
+            except ValueError:
+                continue
+    return spans
+
+
+def caption_coverage(path: Path | None, words: list[dict] | None) -> float:
+    """Percent of spoken seconds that have a caption on screen.
+
+    Speech seconds are the union of the word intervals, so a pause between
+    words is not a missing caption. With no speech there is nothing to miss.
+    """
+    speech = _merge_spans(
+        (word.get("start", 0.0), word.get("end", 0.0)) for word in words or []
+    )
+    if not speech:
+        return 100.0
+    on_screen = _merge_spans(caption_spans(path))
+    covered = 0.0
+    i = j = 0
+    while i < len(speech) and j < len(on_screen):
+        low = max(speech[i][0], on_screen[j][0])
+        high = min(speech[i][1], on_screen[j][1])
+        if high > low:
+            covered += high - low
+        if speech[i][1] <= on_screen[j][1]:
+            i += 1
+        else:
+            j += 1
+    return min(100.0, 100.0 * covered / _span_total(speech))

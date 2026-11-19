@@ -334,6 +334,78 @@ def check_caption_style():
     return "bold white/yellow karaoke, 4-word cap, seam-centred, shrinks instead of overflowing"
 
 
+def check_caption_position():
+    from . import captions
+
+    assert captions.position_mode(_Cfg({})) == "seam"
+    assert captions.position_mode(_Cfg({"captions": {"position": "bottom"}})) == "bottom"
+    assert captions.position_mode(_Cfg({"captions": {"position": "BOTTOM"}})) == "bottom"
+    try:
+        captions.position_mode(_Cfg({"captions": {"position": "middle"}}))
+        raise AssertionError("expected an unknown caption position to be refused")
+    except ValueError as exc:
+        assert "seam" in str(exc) and "bottom" in str(exc), exc
+
+    words = [
+        {"word": "Bhai", "start": 0.0, "end": 0.4},
+        {"word": "schedule", "start": 0.4, "end": 0.8},
+    ]
+
+    def cfg(position, margin_l=90, margin_r=90):
+        return _Cfg(
+            {
+                "video": {"width": 1080, "height": 1920},
+                "caption": {"margin_l": margin_l, "margin_r": margin_r},
+                "captions": {"position": position},
+            }
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        seam_out = Path(tmp) / "seam.ass"
+        captions.build_ass(words, seam_out, cfg("seam"), seam=672.0)
+        seam_text = seam_out.read_text(encoding="utf-8")
+        bottom_out = Path(tmp) / "bottom.ass"
+        captions.build_ass(words, bottom_out, cfg("bottom"), seam=672.0)
+        bottom_text = bottom_out.read_text(encoding="utf-8")
+        tight_out = Path(tmp) / "tight.ass"
+        captions.build_ass(words, tight_out, cfg("bottom", 10, 12), seam=None)
+        tight_text = tight_out.read_text(encoding="utf-8")
+
+    assert "\\an5\\pos(540,672)" in seam_text, seam_text
+    assert "\\an5\\pos" not in bottom_text, bottom_text
+    assert "Dialogue: 0," in bottom_text, bottom_text
+    # Side margins are never closer than 60px to the frame edges.
+    assert ",2,60,60,420,1" in tight_text, tight_text
+    return "captions default to the seam; position=bottom works; margins clamp to 60px"
+
+
+def check_caption_two_lines():
+    from . import captions
+
+    words = [
+        {"word": "BEAUTIFUL", "start": i * 0.5, "end": i * 0.5 + 0.4}
+        for i in range(4)
+    ]
+    cfg = _Cfg(
+        {
+            "video": {"width": 1080, "height": 1920},
+            "words_per_caption": 4,
+            "caption": {"size": 88},
+            "captions": {"position": "seam"},
+        }
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "long.ass"
+        captions.build_ass(words, out, cfg, seam=672.0)
+        text = out.read_text(encoding="utf-8")
+
+    cap = [line for line in text.splitlines() if line.startswith("Dialogue: 0,")][0]
+    assert cap.count("\\N") == 1, cap  # at most two lines
+    assert cap.count("\\kf") == 4, cap  # every word still karaoke-timed
+    assert "\\an5\\pos(540,672)" in cap, cap  # the block is centred on the seam
+    return "a long caption wraps to at most two lines, centred on the seam"
+
+
 def check_upload_body():
     try:
         import googleapiclient.discovery as disc
@@ -342,6 +414,22 @@ def check_upload_body():
         return "skipped (google-api-python-client not installed)"
 
     captured = {}
+
+    class FakeFD:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeMedia:
+        def __init__(self, *args, **kwargs):
+            self._fd = FakeFD()
+            self.closed = False
+            captured["media"] = self
+
+        def close(self):
+            self.closed = True
 
     class FakeRequest:
         calls = 0
@@ -361,7 +449,7 @@ def check_upload_body():
 
     original_build, original_media, original_creds = disc.build, ghttp.MediaFileUpload, upload._credentials
     disc.build = lambda *a, **k: FakeYouTube()
-    ghttp.MediaFileUpload = lambda *a, **k: object()
+    ghttp.MediaFileUpload = FakeMedia
     upload._credentials = lambda cfg: "creds"
     try:
         meta = {"title": "T" * 130, "description": "D", "tags": [f"t{i}" for i in range(20)]}
@@ -377,7 +465,10 @@ def check_upload_body():
     assert len(body["snippet"]["tags"]) == 15, len(body["snippet"]["tags"])
     assert body["status"]["privacyStatus"] == "unlisted", body["status"]
     assert captured["part"] == "snippet,status", captured["part"]
-    return "title 100, tags 15, privacy override, resumable request"
+    media = captured["media"]
+    assert media.closed, "the media upload object must be closed after upload"
+    assert media._fd is None or media._fd.closed, "the upload file handle must be closed"
+    return "title 100, tags 15, privacy override, resumable request, handle closed"
 
 
 def check_upload_error_hints():
@@ -410,10 +501,23 @@ def check_signin_error_hints():
 
 def check_upload_records_sidecar():
     import run as runmod
+    import publishers
+    from publishers.base import PublishResult
+
+    class FakePublisher:
+        def publish(self, meta, dry_run=False, privacy=None):
+            return PublishResult(
+                platform="youtube",
+                video_id="vid42",
+                url="https://youtube.com/shorts/vid42",
+                privacy=privacy,
+            )
 
     class Args:
         file = ""
         privacy = "private"
+        template = ""
+        dry_run = False
 
     with tempfile.TemporaryDirectory() as tmp:
         video = Path(tmp) / "clip.mp4"
@@ -422,12 +526,12 @@ def check_upload_records_sidecar():
         sidecar.write_text('{"title": "T", "description": "D", "tags": []}', encoding="utf-8")
         Args.file = str(video)
 
-        saved = runmod.uploadmod.upload
-        runmod.uploadmod.upload = lambda path, meta, cfg, privacy: "vid42"
+        saved = publishers.get_publisher
+        publishers.get_publisher = lambda cfg, platform: FakePublisher()
         try:
             code = runmod.cmd_upload(_Cfg({"upload": {"privacy": "public"}}), Args())
         finally:
-            runmod.uploadmod.upload = saved
+            publishers.get_publisher = saved
 
         data = json.loads(sidecar.read_text(encoding="utf-8"))
 
@@ -528,6 +632,139 @@ def check_split_geometry():
     return "even pane heights, clamped ratios, margin never leaves the frame"
 
 
+def check_card_layout():
+    assert clip.style_settings(_Cfg({})) == "card"
+    assert clip.style_settings(_Cfg({"layout": {"style": "plain"}})) == "plain"
+    assert clip.style_settings(_Cfg({"layout": {"style": "card"}}), "plain") == "plain"
+    try:
+        clip.style_settings(_Cfg({"layout": {"style": "fancy"}}))
+        raise AssertionError("expected an unknown style to be refused")
+    except ValueError as exc:
+        assert "card" in str(exc) and "plain" in str(exc), exc
+
+    opts = clip.card_settings(_Cfg({}), 1080, 1920, 0.35)
+    assert opts["cam_h"] == 672 and opts["main_h"] == 1248, opts
+    assert opts["card_h"] == 550, opts  # 82% of the 672px pane, even
+    assert opts["max_w"] == 810, opts  # 75% of 1080, even
+    assert opts["radius"] == 14 and opts["blur"] == 30, opts
+
+    custom = clip.card_settings(
+        _Cfg(
+            {
+                "layout": {
+                    "card_height": 0.5,
+                    "card_max_width": 0.5,
+                    "card_radius": 8,
+                    "blur": 12,
+                }
+            }
+        ),
+        1080,
+        1920,
+        0.35,
+    )
+    assert custom["card_h"] == 336 and custom["max_w"] == 540, custom
+    assert custom["radius"] == 8 and custom["blur"] == 12, custom
+
+    card = clip.layout_filter("split", 1080, 1920, 30, (0, 0, 400, 400), 0.35, style="card")
+    assert "vstack=inputs=2" in card and card.endswith("[vout]"), card
+    assert "scale=1080:672" in card, card  # top pane: 35%
+    assert "scale=1080:1248" in card, card  # bottom pane: 65%
+    assert "crop=1080:1248" in card, card  # the game fills the full width
+    assert "boxblur=30:2" in card, card  # heavily blurred facecam background
+    assert "eq=brightness=" in card, card  # slightly darkened
+    assert "min(810,550*iw/ih)" in card, card  # aspect-fit card, no stretch
+    assert "geq=" in card and "a='" in card and "pow(" in card, card  # rounded corners
+    assert "colorchannelmixer=aa=0.45" in card, card  # soft shadow
+    assert "overlay=(W-w)/2:(H-h)/2+6" in card, card
+    assert "[1:v]" not in card, card
+
+    with_bottom = clip.layout_filter(
+        "split", 1080, 1920, 30, (0, 0, 400, 400), 0.35, 1, style="card"
+    )
+    assert "[1:v]" in with_bottom, with_bottom
+    assert "[0:v]split=2[cambg][camcard]" in with_bottom, with_bottom
+
+    # plain is still the old solid split with no card effects.
+    plain = clip.layout_filter("split", 1080, 1920, 30, (0, 0, 400, 400), 0.35)
+    assert "boxblur" not in plain and "geq" not in plain and "overlay" not in plain, plain
+    return "card: 35/65 panes, blurred/dark bg, aspect-fit rounded card + shadow"
+
+
+def check_layout_preview():
+    from . import clip
+
+    calls = []
+
+    def fake_ffmpeg(args, cwd=None):
+        calls.append(list(args))
+        Path(args[-1]).write_bytes(b"png")
+
+    saved = clip.ffmpeg
+    clip.ffmpeg = fake_ffmpeg
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = clip.save_layout_preview(
+                Path(tmp) / "clip1.mp4", Path(tmp) / "out", at=1.25
+            )
+            assert dest.name == "layout_preview.png", dest
+            assert dest.parent.name == "out", dest
+            assert dest.exists(), dest
+    finally:
+        clip.ffmpeg = saved
+
+    args = calls[0]
+    assert "-frames:v" in args and args[args.index("-frames:v") + 1] == "1", args
+    assert args[args.index("-ss") + 1] == "1.250", args
+    assert args[-1].endswith("layout_preview.png"), args
+
+    # The preview is taken inside the first caption, not on a blank frame 0.
+    assert clip.preview_timestamp([], 30.0) == 0.0
+    assert abs(clip.preview_timestamp([{"word": "x", "start": 2.0, "end": 2.4}], 30.0) - 2.2) < 1e-9
+    assert abs(clip.preview_timestamp([{"word": "x", "start": 2.0, "end": 2.4}], 0.3) - 0.25) < 1e-9
+    return "out/layout_preview.png is taken inside the first caption (at the new position)"
+
+
+def check_style_flag():
+    import contextlib
+    import io
+
+    import run as runmod
+
+    from . import clip
+
+    captured = []
+    saved = clip.clip_video
+    clip.clip_video = lambda *args, **kwargs: captured.append(kwargs) or [{"file": "x.mp4"}]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            source = Path(tmp) / "x.mp4"
+            source.write_bytes(b"x")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                plain = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                        "--style", "plain",
+                    ]
+                )
+                defaulted = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                    ]
+                )
+    finally:
+        clip.clip_video = saved
+
+    assert plain == 0 and defaulted == 0, (plain, defaulted)
+    assert captured[0]["style"] == "plain", captured[0]
+    assert captured[1]["style"] is None, captured[1]
+    return "clip --style card|plain is passed through; omitted means use config"
+
+
 def check_facecam_scoring():
     try:
         import numpy as np
@@ -613,32 +850,55 @@ def check_sources_lookup():
     return "handles, URLs, case and spacing all match one allow-list entry"
 
 
-def check_sources_refusal():
+def check_sources_unknown():
     empty = _Cfg({"allowed_sources": {}})
-    try:
-        sources.resolve(empty, "anyone")
-        raise AssertionError("expected Refused with an empty allow-list")
-    except sources.Refused as exc:
-        assert "no allowed_sources" in str(exc), exc
-        assert "permission" in str(exc), exc
+    source = sources.resolve(empty, "anyone")
+    assert source.name == "anyone", source
+    assert source.credit == "@anyone", source
 
-    cfg = _Cfg({"allowed_sources": {"allowed-guy": {}}})
-    try:
-        sources.resolve(cfg, "somebody-else")
-        raise AssertionError("expected Refused for an unknown channel")
-    except sources.Refused as exc:
-        text = str(exc)
-        assert "not in allowed_sources" in text, text
-        assert "allowed-guy" in text, text
-        assert "permission" in text, text
+    cfg = _Cfg({"allowed_sources": {"allowed-guy": {"credit": "@guy", "url": "https://x"}}})
+    assert sources.resolve(cfg, "allowed-guy").credit == "@guy"
+    unknown = sources.resolve(cfg, "somebody-else")
+    assert unknown.name == "somebody-else", unknown
+    assert unknown.credit == "@somebody-else", unknown
+    return "channels are optional metadata; unknown channels get a default credit"
 
-    try:
-        sources.resolve(cfg, "")
-        raise AssertionError("expected Refused without --channel")
-    except sources.Refused as exc:
-        assert "no --channel" in str(exc), exc
-    assert issubclass(sources.Refused, RuntimeError)  # cmd_clip catches RuntimeError
-    return "unknown channels are refused by name, never silently clipped"
+
+def check_upload_templates():
+    from . import templates
+
+    cfg = _Cfg(
+        {
+            "upload": {
+                "templates": [
+                    {
+                        "name": "A",
+                        "platform": "youtube",
+                        "privacy": "public",
+                        "title_prefix": "[X] ",
+                        "description_suffix": " #Shorts",
+                        "tags": ["new"],
+                    }
+                ]
+            }
+        }
+    )
+    loaded = templates.load(cfg)
+    assert loaded[0]["name"] == "A", loaded
+    found = templates.find(cfg, "a")
+    assert found is not None and found["privacy"] == "public", found
+    assert templates.find(cfg, "missing") is None
+
+    applied = templates.apply(
+        {"title": "T", "description": "D", "tags": ["old"]}, found
+    )
+    assert applied["title"] == "[X] T", applied
+    assert applied["description"].endswith("#Shorts"), applied
+    assert applied["tags"][0] == "new" and "old" in applied["tags"], applied
+
+    default = templates.load(_Cfg({}))[0]
+    assert default["name"] == "YouTube Private" and default["privacy"] == "private"
+    return "templates load, match names case-insensitively, and apply text/tag overrides"
 
 
 def check_clip_window():
@@ -710,33 +970,63 @@ def check_hook():
     ]
     cfg = _llm_cfg(hook={"enabled": True})
     real_available, real_json = llm.available, llm.chat_json
+    prompts = []
 
     def boom(*args, **kwargs):
         raise RuntimeError("503 Service Unavailable")
 
     try:
         llm.available = lambda _cfg: True
+
+        # Three options: the first is invented, the second is grounded, the third
+        # is never reached. "Up to 5 words" is allowed.
+        def three_options(*args, **kwargs):
+            prompts.append(args[0])
+            return {
+                "hooks": [
+                    "Scientists proved this shocking trick",
+                    "Your brain asks for reward",
+                    "Your brain asks for a reward",
+                ]
+            }
+
+        llm.chat_json = three_options
+        assert clip.build_hook(words, cfg) == "Your brain asks for reward"
+
+        # A shorter grounded option is accepted (up to 5 words).
+        llm.chat_json = lambda *a, **k: {"hooks": ["Your brain asks"]}
+        assert clip.build_hook(words, cfg) == "Your brain asks"
+
+        # Only invented options: fall back to the first five spoken words.
+        llm.chat_json = lambda *a, **k: {"hooks": ["Scientists proved this shocking trick"]}
+        assert clip.build_hook(words, cfg) == "Your brain asks for a"
+
+        # The old single-hook shape still works.
         llm.chat_json = lambda *a, **k: {"hook": "Your brain asks for reward"}
         assert clip.build_hook(words, cfg) == "Your brain asks for reward"
 
-        # 5 words but invented: refused, because nothing in it was said.
-        llm.chat_json = lambda *a, **k: {"hook": "Scientists proved this shocking trick"}
-        assert clip.build_hook(words, cfg) == ""
-
-        # Not 5 words: refused.
-        llm.chat_json = lambda *a, **k: {"hook": "Your brain asks"}
-        assert clip.build_hook(words, cfg) == ""
-
-        # LLM down: skipped, not fatal.
+        # LLM down, or no LLM at all: still a hook, taken from the transcript.
         llm.chat_json = boom
-        assert clip.build_hook(words, cfg) == ""
+        assert clip.build_hook(words, cfg) == "Your brain asks for a"
+        llm.available = lambda _cfg: False
+        llm.chat_json = lambda *a, **k: {"hooks": []}
+        assert clip.build_hook(words, cfg) == "Your brain asks for a"
 
         # Nothing said, or the hook turned off: no hook.
-        llm.chat_json = lambda *a, **k: {"hook": "Your brain asks for reward"}
         assert clip.build_hook([], cfg) == ""
         assert clip.build_hook(words, _llm_cfg(hook={"enabled": False})) == ""
     finally:
         llm.available, llm.chat_json = real_available, real_json
+
+    assert prompts, prompts
+    assert "3 different hook options" in prompts[0], prompts[0]
+    assert "at most 5" in prompts[0], prompts[0]
+    assert "Roman" in prompts[0], prompts[0]
+    assert "never translate to English" in prompts[0], prompts[0]
+
+    assert clip.transcript_hook("") == ""
+    assert clip.transcript_hook("one two three four five six") == "one two three four five"
+    assert clip.transcript_hook("one two.") == "one two"
 
     assert clip.hook_grounded("Your brain asks for a reward", "your brain asks for a reward")
     assert clip.hook_grounded("Your brain ASKS", "your brain asks for a reward")
@@ -760,7 +1050,7 @@ def check_hook():
     # A hook is an on-screen caption, so a trailing full stop the model adds is dropped.
     assert clip.trim_to_hook_words("brain is wired to spend.") == "brain is wired to spend"
     assert clip.trim_to_hook_words("Wait ten minutes before buying.") == "Wait ten minutes before buying"
-    return "exactly 5 words, grounded in the transcript, skipped with a warning when the LLM fails"
+    return "3 options, first grounded wins, transcript fallback, never empty when there is speech"
 
 
 def check_hook_credit_ass():
@@ -1018,18 +1308,41 @@ def check_transcript_windows():
 
 def check_transcript_cache():
     words = _fake_words(30.0)
+    cfg = _Cfg({"transcribe": {"language": "auto"}, "captions": {"script": "roman"}})
     with tempfile.TemporaryDirectory() as tmp:
         cache_dir = Path(tmp)
         source = cache_dir / "vod.mp4"
         source.write_bytes(b"not really a video")
-        path = clip.transcript_cache_path(source, cache_dir)
+        path = clip.transcript_cache_path(source, cache_dir, cfg)
         assert not path.exists()
         clip.save_transcript(path, source, 30.0, words)
         assert clip.load_transcript(path) == words
         # A different file must not reuse the same cache entry.
         other = cache_dir / "other.mp4"
         other.write_bytes(b"different bytes")
-        assert clip.transcript_cache_path(other, cache_dir) != path
+        assert clip.transcript_cache_path(other, cache_dir, cfg) != path
+        # Whisper settings are part of the key, so an old English-style
+        # transcript cannot be reused after changing language/prompt/script.
+        hi = _Cfg({"transcribe": {"language": "hi"}, "captions": {"script": "roman"}})
+        original = _Cfg({"captions": {"script": "original"}})
+        prompted = _Cfg(
+            {"transcribe": {"language": "auto", "initial_prompt": "a different prompt"}}
+        )
+        medium = _Cfg({"transcribe": {"clip_model": "medium"}, "captions": {"script": "roman"}})
+        keys = {
+            clip.transcript_cache_path(source, cache_dir, variant)
+            for variant in (cfg, hi, original, prompted, medium)
+        }
+        assert len(keys) == 5, keys
+        assert clip.transcript_cache_path(source, cache_dir, cfg) == path
+        # Both model names are in the key: the full-pass model and the caption model.
+        saved_model = clip.WHISPER_MODEL
+        clip.WHISPER_MODEL = "medium"
+        try:
+            full_model_changed = clip.transcript_cache_path(source, cache_dir, cfg)
+        finally:
+            clip.WHISPER_MODEL = saved_model
+        assert full_model_changed != path
         # A stale format or junk is ignored rather than trusted.
         path.write_text(json.dumps({"version": 999, "words": words}), encoding="utf-8")
         assert clip.load_transcript(path) is None
@@ -1046,12 +1359,559 @@ def check_transcript_cache():
 
         clip._extract_audio = fail_extract
         try:
-            again = clip.transcribe_full(source, cache_dir, 30.0, _Cfg({}))
+            again = clip.transcribe_full(source, cache_dir, 30.0, cfg)
         finally:
             clip._extract_audio = saved_extract
         assert again == words, again
         assert not calls, calls
-    return "transcript cache round-trips, keys by file, and a hit skips ffmpeg + whisper"
+    return "cache keys by file and by language/initial_prompt/script; a hit skips ffmpeg + whisper"
+
+
+def check_transcribe_settings():
+    from . import captions
+
+    language, prompt, script = clip.transcribe_settings(_Cfg({}))
+    assert language is None, language  # "auto" means let Whisper detect it
+    assert prompt == clip.DEFAULT_INITIAL_PROMPT, prompt
+    assert "Hinglish" in prompt, prompt
+    assert script == "roman", script
+
+    for code in ("hi", "ur", "en"):
+        lang, _, _ = clip.transcribe_settings(_Cfg({"transcribe": {"language": code}}))
+        assert lang == code, (code, lang)
+    assert clip.transcribe_settings(_Cfg({"transcribe": {"language": "HI"}}))[0] == "hi"
+
+    try:
+        clip.transcribe_settings(_Cfg({"transcribe": {"language": "fr"}}))
+        raise AssertionError("expected an unknown language to be refused")
+    except ValueError as exc:
+        assert "auto" in str(exc) and "hi" in str(exc), exc
+    try:
+        clip.transcribe_settings(_Cfg({"captions": {"script": "latin"}}))
+        raise AssertionError("expected an unknown script to be refused")
+    except ValueError as exc:
+        assert "roman" in str(exc) and "original" in str(exc), exc
+
+    # The old boolean still means enabled, and the script still defaults to roman.
+    assert captions.enabled(_Cfg({"captions": True})) is True
+    assert captions.enabled(_Cfg({"captions": False})) is False
+    assert captions.enabled(_Cfg({"captions": {"enabled": False}})) is False
+    assert clip.transcribe_settings(_Cfg({"captions": True}))[2] == "roman"
+    assert clip.transcribe_settings(_Cfg({"captions": {"script": "ORIGINAL"}}))[2] == "original"
+    return "language auto/hi/ur/en and script roman/original validate; defaults are safe"
+
+
+def check_translit():
+    from . import translit
+
+    cases = {
+        "नमस्ते": "namaste",
+        "क्या": "kya",
+        "है": "hai",
+        "भाई": "bhai",
+        "नहीं": "nahin",
+        "बात।": "baat.",
+        "کیا": "kya",
+        "ہے": "hai",
+        "نہیں": "nahi",
+        "میں": "main",
+    }
+    for source, expected in cases.items():
+        assert translit.to_roman(source) == expected, (source, translit.to_roman(source))
+    assert translit.to_roman("stream ka schedule kya hai?") == "stream ka schedule kya hai?"
+    assert translit.apply_script("नमस्ते", "original") == "नमस्ते"
+    assert translit.apply_script("नमस्ते", "roman") == "namaste"
+    assert translit.apply_script("schedule", "roman") == "schedule"
+    assert translit.script_of("नमस्ते") == "devanagari"
+    assert translit.script_of("کیا") == "arabic"
+    assert translit.script_of("schedule") == "latin"
+    # Romanising twice is a no-op (the render path applies it defensively).
+    assert translit.to_roman(translit.to_roman("नमस्ते दोस्तों")) == "namaste doston"
+    return "Devanagari and Urdu become Roman; Latin text and punctuation are untouched"
+
+
+def check_transcribe_mocked_whisper():
+    from . import clip
+
+    class Word:
+        def __init__(self, word, start, end):
+            self.word, self.start, self.end = word, start, end
+
+    class Segment:
+        def __init__(self, words):
+            self.words = words
+
+    class FakeModel:
+        def __init__(self):
+            self.calls = []
+
+        def transcribe(self, audio, **kwargs):
+            self.calls.append(kwargs)
+            return [Segment([Word("नमस्ते", 0.0, 0.5), Word("दोस्तों", 0.5, 1.0)])], None
+
+    model = FakeModel()
+    loaded = []
+
+    def fake_whisper(local_files_only=False, model_name=None):
+        loaded.append(model_name)
+        return model
+
+    saved_whisper, saved_read = clip._whisper, clip._read_wav
+    clip._whisper = fake_whisper
+    clip._read_wav = lambda media: None
+    try:
+        roman = clip.transcribe(
+            Path("x.wav"),
+            cfg=_Cfg({"transcribe": {"language": "hi"}, "captions": {"script": "roman"}}),
+        )
+        auto = clip.transcribe(Path("x.wav"), cfg=_Cfg({}))
+        original = clip.transcribe(
+            Path("x.wav"),
+            cfg=_Cfg({"transcribe": {"language": "ur"}, "captions": {"script": "original"}}),
+        )
+        clip_words = clip.transcribe(
+            Path("x.wav"),
+            cfg=_Cfg({"transcribe": {"clip_model": "small"}}),
+            clip_pass=True,
+        )
+        medium_words = clip.transcribe(
+            Path("x.wav"),
+            cfg=_Cfg({"transcribe": {"clip_model": "medium"}}),
+            clip_pass=True,
+        )
+        full_with_clip_cfg = clip.transcribe(
+            Path("x.wav"), cfg=_Cfg({"transcribe": {"clip_model": "medium"}})
+        )
+    finally:
+        clip._whisper, clip._read_wav = saved_whisper, saved_read
+
+    assert [w["word"] for w in roman] == ["namaste", "doston"], roman
+    assert [w["word"] for w in auto] == ["namaste", "doston"], auto
+    assert [w["word"] for w in original] == ["नमस्ते", "दोस्तों"], original
+    assert [w["word"] for w in clip_words] == ["namaste", "doston"], clip_words
+    assert [w["word"] for w in medium_words] == ["namaste", "doston"], medium_words
+    assert [w["word"] for w in full_with_clip_cfg] == ["namaste", "doston"], full_with_clip_cfg
+
+    # Full pass keeps the base model; the caption pass uses clip_model.
+    assert loaded == [
+        clip.WHISPER_MODEL,
+        clip.WHISPER_MODEL,
+        clip.WHISPER_MODEL,
+        "small",
+        "medium",
+        clip.WHISPER_MODEL,
+    ], loaded
+
+    first, second, third, clip_call, medium_call, full_call = model.calls
+    assert first["task"] == "transcribe", first
+    assert all("translate" not in str(value).lower() for value in first.values()), first
+    assert first["language"] == "hi", first
+    assert first["initial_prompt"] and "Hinglish" in first["initial_prompt"], first
+    assert first["beam_size"] == 1 and first["condition_on_previous_text"] is True, first
+    assert second["language"] is None, second  # config default "auto"
+    assert third["language"] == "ur", third
+    assert third["task"] == "transcribe", third
+    assert third["initial_prompt"], third
+
+    # The per-clip caption pass: the better model and settings.
+    for call in (clip_call, medium_call):
+        assert call["task"] == "transcribe", call
+        assert call["beam_size"] == 5, call
+        assert call["vad_filter"] is True, call
+        assert call["condition_on_previous_text"] is False, call
+    assert full_call["beam_size"] == 1, full_call
+    assert full_call["condition_on_previous_text"] is True, full_call
+
+    try:
+        clip.clip_model(_Cfg({"transcribe": {"clip_model": "large"}}))
+        raise AssertionError("expected an unknown clip model to be refused")
+    except ValueError as exc:
+        assert "base" in str(exc) and "medium" in str(exc), exc
+    return "full pass keeps base/beam 1; caption pass uses clip_model with beam 5 and no context"
+
+
+def check_clip_prompt_language():
+    from . import clip, llm
+
+    prompts = []
+    replies = [
+        {"hook": "bhai stream ka schedule kya"},
+        {
+            "title": "Bhai stream ka schedule",
+            "description": "Ye scene dekho.\n\n#a #b #c\n\n#Shorts",
+            "tags": ["stream"],
+        },
+    ]
+    saved_available, saved_json = llm.available, llm.chat_json
+    llm.available = lambda cfg: True
+
+    def chat_json(prompt, cfg, max_tokens=8000):
+        prompts.append(prompt)
+        return replies[len(prompts) - 1]
+
+    llm.chat_json = chat_json
+    cfg = _Cfg(
+        {
+            "hook": {"enabled": True},
+            "llm": {"provider": "gemini", "model": "x"},
+            "captions": {"script": "roman"},
+        }
+    )
+    words = [
+        {"word": w, "start": i * 0.4, "end": i * 0.4 + 0.3}
+        for i, w in enumerate("bhai stream ka schedule kya hai".split())
+    ]
+    try:
+        hook = clip.build_hook(words, cfg)
+        meta = clip.build_meta(Path("vod.mp4"), 1, words, cfg, 30.0)
+    finally:
+        llm.available, llm.chat_json = saved_available, saved_json
+
+    # The model's own language survives; nothing is rewritten into English.
+    assert hook == "bhai stream ka schedule kya", hook
+    assert meta["title"] == "Bhai stream ka schedule", meta["title"]
+    assert "Ye scene dekho" in meta["description"], meta["description"]
+
+    assert len(prompts) == 2, prompts
+    for prompt in prompts:
+        lowered = prompt.lower()
+        assert "never translate to english" in lowered, prompt
+        assert "language and style" in lowered, prompt
+        assert "do not" in lowered and ("invent" in lowered or "claim" in lowered), prompt
+    moment = clip.MOMENT_PROMPT.lower()
+    assert "never translate to english" in moment, clip.MOMENT_PROMPT
+    assert "same language and style" in moment, clip.MOMENT_PROMPT
+    return "moments/hook/title/description prompts forbid translation and invented claims"
+
+
+def check_caption_script_font():
+    from . import captions
+
+    def cfg(script):
+        return _Cfg(
+            {
+                "video": {"width": 1080, "height": 1920},
+                "words_per_caption": 4,
+                "caption": {
+                    "font": "Arial Black",
+                    "font_devanagari": "Nirmala UI",
+                    "font_arabic": "Urdu Typesetting",
+                    "size": 88,
+                },
+                "captions": {"script": script},
+            }
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dev = Path(tmp) / "dev.ass"
+        captions.build_ass(
+            [{"word": "नमस्ते", "start": 0.0, "end": 0.4}], dev, cfg("original")
+        )
+        dev_text = dev.read_text(encoding="utf-8")
+        roman = Path(tmp) / "roman.ass"
+        captions.build_ass(
+            [{"word": "नमस्ते", "start": 0.0, "end": 0.4}], roman, cfg("roman")
+        )
+        roman_text = roman.read_text(encoding="utf-8")
+        urdu = Path(tmp) / "urdu.ass"
+        captions.build_ass(
+            [{"word": "کیا", "start": 0.0, "end": 0.4}], urdu, cfg("original")
+        )
+        urdu_text = urdu.read_text(encoding="utf-8")
+
+    assert "Style: Cap,Nirmala UI," in dev_text, dev_text
+    assert "नमस्ते" in dev_text, dev_text
+    assert "Style: Cap,Arial Black," in roman_text, roman_text
+    assert "namaste" in roman_text and "नमस्ते" not in roman_text, roman_text
+    assert "Style: Cap,Urdu Typesetting," in urdu_text, urdu_text
+    return "original keeps its script with a capable font; roman converts back to Arial Black"
+
+
+def check_caption_fill_gaps():
+    from . import captions
+
+    words = [
+        {"word": "one", "start": 0.0, "end": 0.4},
+        {"word": "two", "start": 0.5, "end": 0.9},
+        # 0.9s gap: a new caption line, but under 1.2s, so the old line holds.
+        {"word": "three", "start": 1.8, "end": 2.2},
+        {"word": "four", "start": 2.3, "end": 2.7},
+        # 2.0s gap: too long to hold the previous line.
+        {"word": "five", "start": 4.7, "end": 5.1},
+    ]
+
+    def cfg(fill):
+        return _Cfg(
+            {
+                "video": {"width": 1080, "height": 1920},
+                "words_per_caption": 2,
+                "captions": {"fill_gaps": fill},
+            }
+        )
+
+    def ends(text):
+        return [
+            line.split(",")[2]
+            for line in text.splitlines()
+            if line.startswith("Dialogue: 0,")
+        ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        on = Path(tmp) / "on.ass"
+        captions.build_ass(words, on, cfg(True))
+        on_ends = ends(on.read_text(encoding="utf-8"))
+        off = Path(tmp) / "off.ass"
+        captions.build_ass(words, off, cfg(False))
+        off_ends = ends(off.read_text(encoding="utf-8"))
+
+    assert on_ends[0] == "0:00:01.80", on_ends  # held until the next word starts
+    assert off_ends[0] == "0:00:01.08", off_ends  # previous behaviour: end + 0.18
+    assert on_ends[1] == "0:00:02.88", on_ends  # 2.0s gap is not filled
+    assert off_ends[1] == "0:00:02.88", off_ends
+    return "pauses under 1.2s hold the previous caption; longer pauses do not"
+
+
+def check_caption_coverage():
+    from . import captions
+
+    words = [
+        {"word": "a", "start": 0.0, "end": 1.0},
+        {"word": "b", "start": 1.0, "end": 2.0},
+    ]
+    cfg = _Cfg(
+        {
+            "video": {"width": 1080, "height": 1920},
+            "words_per_caption": 4,
+            "captions": {"fill_gaps": True},
+        }
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        full = Path(tmp) / "full.ass"
+        captions.build_ass(words, full, cfg)
+        assert abs(captions.caption_coverage(full, words) - 100.0) < 0.01
+
+        half = Path(tmp) / "half.ass"
+        half.write_text(
+            "\n".join(
+                [
+                    "[Script Info]",
+                    "ScriptType: v4.00+",
+                    "[Events]",
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+                    "Dialogue: 0,0:00:00.00,0:00:01.00,Cap,,0,0,0,,a",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        assert abs(captions.caption_coverage(half, words) - 50.0) < 0.01
+
+        assert captions.caption_coverage(None, []) == 100.0
+        assert captions.caption_coverage(Path(tmp) / "missing.ass", words) == 0.0
+    return "coverage is the overlap of captions with speech; missing captions are reported"
+
+
+def check_game_filter():
+    import contextlib
+    import io
+
+    from . import clip
+
+    source = Path("source.mp4")
+    moments = [
+        {"start": 0.0, "length": 20.0, "end": 20.0},
+        {"start": 100.0, "length": 20.0, "end": 120.0},
+        {"start": 200.0, "length": 20.0, "end": 220.0},
+    ]
+    cfg = _Cfg({"moments": {"require_game": True}, "llm": {"provider": "gemini", "model": "x"}})
+
+    frames = []
+    calls = []
+
+    def fake_ffmpeg(args):
+        calls.append(list(args))
+        out = Path(args[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"jpg")
+        frames.append(out)
+
+    # moment 1: 3/3 game; moment 2: 1/3; moment 3: 2/3.
+    votes = iter([True, True, True, False, False, True, True, True, False])
+
+    def fake_json(prompt, cfg, max_tokens=8000, images=None):
+        assert "game" in prompt.lower(), prompt
+        assert images and Path(images[0]).exists(), images
+        return {"game": next(votes)}
+
+    saved_ffmpeg = clip.ffmpeg
+    saved_available, saved_json = clip.llm.available, clip.llm.chat_json
+    clip.ffmpeg = fake_ffmpeg
+    clip.llm.available = lambda cfg: True
+    clip.llm.chat_json = fake_json
+    text = io.StringIO()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+                kept = clip.filter_game_moments(moments, source, cfg, Path(tmp))
+            first_calls = list(calls)
+            # require_game false: the check is skipped entirely.
+            calls.clear()
+            off = _Cfg({"moments": {"require_game": False}})
+            assert clip.filter_game_moments(moments, source, off, Path(tmp)) is moments
+            assert not calls, calls
+    finally:
+        clip.ffmpeg = saved_ffmpeg
+        clip.llm.available, clip.llm.chat_json = saved_available, saved_json
+
+    assert [m["start"] for m in kept] == [0.0, 200.0], kept
+    assert len(first_calls) == 9, len(first_calls)  # 3 frames per moment
+    for call in first_calls:
+        assert "scale=512:-2" in " ".join(call), call
+    logged = text.getvalue()
+    assert logged.count("kept") == 2, logged
+    assert logged.count("dropped") == 1, logged
+    assert "game footage 3/3" in logged, logged
+    assert "game footage 1/3" in logged, logged
+
+    # No LLM: do not block, keep everything, warn.
+    saved_available = clip.llm.available
+    clip.llm.available = lambda cfg: False
+    text = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            assert clip.filter_game_moments(moments, source, cfg, Path(".")) == moments
+    finally:
+        clip.llm.available = saved_available
+    assert "game check skipped" in text.getvalue(), text.getvalue()
+    return "3 frames at 20/50/80%, majority vote drops non-game moments, no model never blocks"
+
+
+def check_clip_hook_flag():
+    import contextlib
+    import io
+
+    import run as runmod
+
+    from . import clip
+
+    captured = []
+    saved = clip.clip_video
+    clip.clip_video = lambda *args, **kwargs: captured.append(kwargs) or [{"file": "x.mp4"}]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            source = Path(tmp) / "x.mp4"
+            source.write_bytes(b"x")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                forced = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                        "--hook", "forced hook here",
+                    ]
+                )
+                defaulted = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                    ]
+                )
+    finally:
+        clip.clip_video = saved
+
+    assert forced == 0 and defaulted == 0, (forced, defaulted)
+    assert captured[0]["forced_hook"] == "forced hook here", captured[0]
+    assert captured[1]["forced_hook"] == "", captured[1]
+    return "clip --hook is passed through as forced_hook and defaults to empty"
+
+
+def check_clip_relative_paths():
+    import contextlib
+    import io
+    import os
+
+    import run as runmod
+
+    from . import clip
+
+    captured = []
+    saved = clip.clip_video
+    clip.clip_video = lambda *args, **kwargs: captured.append((args, kwargs)) or [
+        {"file": "x.mp4"}
+    ]
+    cwd = os.getcwd()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            expected_file = root / "input.mp4"
+            expected_bottom = root / "bottom.mp4"
+            expected_file.write_bytes(b"x")
+            expected_bottom.write_bytes(b"x")
+            (root / "config.json").write_text("{}", encoding="utf-8")
+            os.chdir(root)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = runmod.main(
+                        [
+                            "--config", "config.json", "clip",
+                            "--file", "input.mp4", "--channel", "stream-test",
+                            "--bottom", "bottom.mp4", "--layout", "split",
+                        ]
+                    )
+            finally:
+                os.chdir(cwd)
+    finally:
+        os.chdir(cwd)
+        clip.clip_video = saved
+
+    assert code == 0, code
+    args, kwargs = captured[0]
+    assert Path(args[0]) == expected_file, args[0]
+    assert Path(kwargs["bottom"]) == expected_bottom, kwargs["bottom"]
+    assert Path(args[0]).is_absolute(), args[0]
+    assert Path(kwargs["bottom"]).is_absolute(), kwargs["bottom"]
+    return "relative --file and --bottom are absolute before clip_video runs"
+
+
+def check_render_absolute_inputs():
+    from . import clip
+
+    calls = []
+
+    def fake_ffmpeg(args, cwd=None):
+        calls.append((list(args), cwd))
+        Path(args[-1]).write_bytes(b"x")
+
+    saved = clip.ffmpeg
+    clip.ffmpeg = fake_ffmpeg
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            out = Path(tmp) / "out.mp4"
+            clip.render_clip(
+                source=Path("relative-input.mp4"),
+                out=out,
+                start=0.0,
+                length=1.0,
+                chain="[0:v]null[vout]",
+                cwd=work,
+                bottom=Path("relative-bottom.mp4"),
+                has_audio=False,
+            )
+            assert out.exists(), out
+    finally:
+        clip.ffmpeg = saved
+
+    assert len(calls) == 1, calls
+    args, cwd = calls[0]
+    inputs = [args[index + 1] for index, token in enumerate(args) if token == "-i"]
+    assert len(inputs) == 2, inputs
+    assert all(Path(path).is_absolute() for path in inputs), inputs
+    assert Path(inputs[0]).name == "relative-input.mp4", inputs[0]
+    assert Path(inputs[1]).name == "relative-bottom.mp4", inputs[1]
+    assert Path(cwd).name == "work", cwd
+    return "render_clip hands ffmpeg absolute input paths even for relative sources"
 
 
 def check_rerender_id_lookup():
@@ -1066,7 +1926,7 @@ def check_rerender_id_lookup():
             (out / f"{stem}.mp4").write_bytes(b"x")
             (out / f"{stem}.json").write_text("{}", encoding="utf-8")
 
-        cfg = _Cfg({"paths": {"out": tmp, "queue": f"{tmp}/queue"}}, root=tmp)
+        cfg = _Cfg({"paths": {"out": tmp}}, root=tmp)
 
         # Full stem, unique prefix, and a .mp4 suffix all resolve to the same clip.
         # The two stems differ at the seconds digit, so "20260101-120000" is unique
@@ -1156,53 +2016,6 @@ def check_rerender_missing_fields():
     return "old sidecars are refused by name; broken JSON is a message, not a traceback"
 
 
-def check_rerender_allow_list():
-    import shutil
-
-    from . import rerender
-
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp)
-        source = out / "source.mp4"
-        source.write_bytes(b"x")
-        stem = "20260101-120000-source-clip1"
-        meta = {
-            "source": str(source),
-            "start": 0.0,
-            "duration": 25.0,
-            "channel": "someone-else",
-            "layout": "crop",
-            "facecam": "",
-            "split_ratio": 0.45,
-            "hook": "",
-            "credit": "@someone-else",
-            "captions": True,
-        }
-        (out / f"{stem}.mp4").write_bytes(b"x")
-        (out / f"{stem}.json").write_text(json.dumps(meta), encoding="utf-8")
-
-        cfg = _Cfg({"allowed_sources": {"stream-test": {}}, "paths": {"out": tmp, "work": tmp}}, root=tmp)
-
-        # Same gate as clip: a channel that left the allow-list cannot be rerendered.
-        try:
-            rerender.rerender(cfg, stem)
-            raise AssertionError("expected Refused for a channel outside the allow-list")
-        except sources.Refused as exc:
-            text = str(exc)
-            assert "not in allowed_sources" in text, text
-            assert "someone-else" in text, text
-
-        # An empty allow-list refuses everything, before any work is done.
-        try:
-            empty = _Cfg({"allowed_sources": {}, "paths": {"out": tmp, "work": tmp}}, root=tmp)
-            rerender.rerender(empty, stem)
-            raise AssertionError("expected Refused with an empty allow-list")
-        except sources.Refused as exc:
-            assert "no allowed_sources" in str(exc), exc
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "rerender re-checks allowed_sources exactly like clip does"
-
-
 def check_rerender_no_network():
     import shutil
 
@@ -1269,8 +2082,7 @@ def check_rerender_no_network():
                 {
                     "allowed_sources": {"stream-test": {"credit": "@stream-test"}},
                     "split_ratio": 0.45,
-                    "paths": {"out": tmp, "work": tmp, "queue": f"{tmp}/queue"},
-                    "require_approval": True,
+                    "paths": {"out": tmp, "work": tmp},
                 },
                 root=tmp,
             )
@@ -1285,21 +2097,12 @@ def check_rerender_no_network():
             # The hook and the metadata were carried over, not regenerated.
             assert meta_out["hook"] == "brain is wired to spend", meta_out["hook"]
             assert meta_out["metadata_reused"] is True, meta_out
-            # A new version is queued as pending, with its own sidecar.
+            # A new version is written next to the original, with its own sidecar.
             assert Path(meta_out["file"]).name.endswith("-v2.mp4"), meta_out["file"]
             assert Path(meta_out["file"]).with_suffix(".json").exists()
-            from . import queue as queuemod
-
-            statuses = {row["id"]: row["status"] for row in queuemod.entries(cfg)}
-            new_id = Path(meta_out["file"]).stem
-            assert statuses.get(new_id) == "pending", statuses
-            # The version it replaces is retired, and its bytes are unchanged.
-            assert statuses.get(stem) == "superseded", statuses
-            superseded = Path(tmp) / "queue" / "superseded"
-            assert (superseded / f"{stem}.mp4").exists()
-            retired = json.loads((superseded / f"{stem}.json").read_text(encoding="utf-8"))
-            assert retired["queue"]["superseded_by"] == new_id, retired["queue"]
-            assert before  # the original sidecar was readable before the rerender
+            # The original is untouched.
+            assert (out / f"{stem}.json").read_text(encoding="utf-8") == before
+            assert (out / f"{stem}.mp4").exists()
             shutil.rmtree(tmp, ignore_errors=True)
     finally:
         llm.chat_json = saved["chat_json"]
@@ -1314,18 +2117,15 @@ def check_rerender_no_network():
 
 
 def _queue_cfg(tmp: str, **extra) -> _Cfg:
-    """A config with an allow-list entry that carries permission + proof."""
+    """A config with optional channel metadata for the remaining checks."""
     data = {
-        "paths": {"out": tmp, "work": tmp, "queue": f"{tmp}/queue"},
+        "paths": {"out": tmp, "work": tmp},
         "allowed_sources": {
             "stream-test": {
                 "credit": "@stream-test",
                 "url": "https://youtube.com/@stream-test",
-                "permission_type": "campaign",
-                "proof": "https://example.test/campaign-terms",
             }
         },
-        "require_approval": True,
         "publish": {"youtube": {"privacy": "private", "daily_limit": 6}},
     }
     for key, value in extra.items():
@@ -1357,263 +2157,6 @@ def _queue_clip(tmp: Path, stem: str = "20260101-120000-stream-clip1", **over) -
     meta.update(over)
     video.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
     return video, meta
-
-
-def check_queue_states():
-    import shutil
-
-    from . import queue
-
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = _queue_cfg(tmp)
-        root = Path(tmp)
-        video, meta = _queue_clip(root)
-        dest = queue.enqueue(cfg, video, meta)
-
-        # A rendered clip lands in pending/, and the original spot is cleared.
-        assert dest.parent.name == "pending", dest
-        assert not video.exists(), "the clip should have moved out of out/"
-        rows = queue.entries(cfg)
-        assert len(rows) == 1 and rows[0]["status"] == "pending", rows
-
-        approved = queue.approve(cfg, "clip1")
-        assert approved["queue"]["status"] == "approved", approved["queue"]
-        assert queue.entries(cfg)[0]["status"] == "approved"
-
-        # Re-approving is refused rather than silently no-oping.
-        try:
-            queue.approve(cfg, "clip1")
-            raise AssertionError("expected a duplicate-approval refusal")
-        except queue.QueueError as exc:
-            assert "already approved" in str(exc), exc
-
-        # reject works from pending only.
-        video2, meta2 = _queue_clip(root, stem="20260101-120001-stream-clip2")
-        queue.enqueue(cfg, video2, meta2)
-        rejected = queue.reject(cfg, "clip2", reason="off-brand")
-        assert rejected["queue"]["status"] == "rejected", rejected["queue"]
-        assert rejected["queue"]["reason"] == "off-brand", rejected["queue"]
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "pending -> approved -> (refused again); pending -> rejected with a reason"
-
-
-def check_queue_ambiguous_ids():
-    import shutil
-
-    from . import queue
-
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = _queue_cfg(tmp)
-        root = Path(tmp)
-        for stem in ("20260101-120000-stream-clip1", "20260101-120001-stream-clip2"):
-            video, meta = _queue_clip(root, stem=stem)
-            queue.enqueue(cfg, video, meta)
-
-        # A prefix shared by both clips must be listed, not guessed.
-        try:
-            queue.find(cfg, "20260101-12000")
-            raise AssertionError("expected ambiguity")
-        except queue.QueueError as exc:
-            text = str(exc)
-            assert "ambiguous" in text, text
-            assert "clip1" in text and "clip2" in text, text
-
-        # An unknown id lists what is actually in the queue.
-        try:
-            queue.find(cfg, "nope")
-            raise AssertionError("expected a miss")
-        except queue.QueueError as exc:
-            assert "no queued clip matches" in str(exc), exc
-
-        # A unique fragment resolves.
-        assert queue.find(cfg, "clip2")["id"].endswith("clip2")
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "ambiguous ids list every match; unknown ids list the queue; unique fragments resolve"
-
-
-def check_queue_supersede():
-    import shutil
-
-    from . import queue
-
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = _queue_cfg(tmp)
-        root = Path(tmp)
-        v1, meta1 = _queue_clip(root)
-        queue.enqueue(cfg, v1, meta1)
-        queue.approve(cfg, "clip1")
-
-        # A newer version is pending, and the approved one is retired.
-        v2, meta2 = _queue_clip(root, stem="20260101-120000-stream-clip1-v2", version=2)
-        queue.enqueue(cfg, v2, meta2)
-        queue.supersede(cfg, "20260101-120000-stream-clip1", "20260101-120000-stream-clip1-v2")
-
-        statuses = {row["id"]: row["status"] for row in queue.entries(cfg)}
-        assert statuses["20260101-120000-stream-clip1"] == "superseded", statuses
-        assert statuses["20260101-120000-stream-clip1-v2"] == "pending", statuses
-
-        # The superseded version can no longer be approved, so only one can go out.
-        try:
-            queue.approve(cfg, "20260101-120000-stream-clip1")
-            raise AssertionError("expected a refusal for a superseded version")
-        except queue.QueueError as exc:
-            assert "superseded" in str(exc), exc
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "a rerendered version supersedes the old one, which can no longer be approved"
-
-
-def check_queue_not_approved_no_upload():
-    import shutil
-
-    from . import queue
-    from publishers import get_publisher
-
-    calls = []
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = _queue_cfg(tmp)
-        root = Path(tmp)
-        video, meta = _queue_clip(root)
-        queue.enqueue(cfg, video, meta)
-
-        publisher = get_publisher(cfg, "youtube")
-        publisher._publish = lambda clip, privacy: calls.append(clip) or None
-
-        entry = queue.find(cfg, "clip1")
-        assert entry["status"] == "pending", entry["status"]
-        # The CLI refuses before the publisher is ever reached; assert the gate
-        # itself here so the rule is tested without the argparse layer.
-        assert entry["status"] != "approved"
-        assert not calls, calls
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "a pending clip is never approved, so the publisher is never reached"
-
-
-def check_queue_no_double_upload():
-    import shutil
-
-    from . import queue
-
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = _queue_cfg(tmp)
-        root = Path(tmp)
-        video, meta = _queue_clip(root)
-        queue.enqueue(cfg, video, meta)
-        queue.approve(cfg, "clip1")
-
-        first = queue.mark_uploaded(cfg, "clip1", "youtube", "abc123", "https://y/abc123", "private")
-        assert first["queue"]["status"] == "uploaded", first["queue"]
-        assert first["video_id"] == "abc123", first
-        assert first["url"] == "https://y/abc123", first
-        assert first["privacy"] == "private", first
-
-        # Uploading the same clip twice is refused.
-        try:
-            queue.mark_uploaded(cfg, "clip1", "youtube", "zzz", "https://y/zzz", "private")
-            raise AssertionError("expected a double-upload refusal")
-        except queue.QueueError as exc:
-            assert "already uploaded" in str(exc), exc
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "uploaded is recorded once, and a second upload of the same clip is refused"
-
-
-def check_permission_required():
-    import shutil
-
-    from . import queue, safety
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        base = {
-            "paths": {"out": tmp, "work": tmp, "queue": f"{tmp}/queue"},
-            "require_approval": True,
-        }
-
-        # No permission_type: refused, and the message names the field.
-        cfg = _Cfg(
-            {
-                **base,
-                "allowed_sources": {
-                    "stream-test": {
-                        "credit": "@stream-test",
-                        "url": "https://youtube.com/@stream-test",
-                        "proof": "https://example.test/terms",
-                    }
-                },
-            },
-            root=tmp,
-        )
-        video, meta = _queue_clip(root)
-        queue.enqueue(cfg, video, meta)
-        try:
-            queue.approve(cfg, "clip1")
-            raise AssertionError("expected a permission refusal")
-        except queue.QueueError as exc:
-            assert "permission" in str(exc).lower(), exc
-        assert queue.entries(cfg)[0]["status"] == "pending", "a refused approval must not move it"
-
-        # permission_type but no proof: also refused.
-        cfg2 = _Cfg(
-            {
-                **base,
-                "allowed_sources": {
-                    "stream-test": {
-                        "credit": "@stream-test",
-                        "url": "https://youtube.com/@stream-test",
-                        "permission_type": "campaign",
-                    }
-                },
-            },
-            root=tmp,
-        )
-        assert not safety.permission_ok(cfg2, "stream-test"), "a missing proof must fail"
-
-        # A bogus permission type is refused by name.
-        assert not safety.permission_ok(cfg2, "stream-test", "because-i-want-to")
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "missing permission_type or proof refuses approval, and the clip stays pending"
-
-
-def check_publish_checks():
-    import shutil
-
-    from . import safety
-
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = _queue_cfg(tmp)
-        root = Path(tmp)
-        _, meta = _queue_clip(root)
-        _, _ = None, None
-
-        # The good sidecar passes.
-        assert safety.check_publishable(cfg, meta) == "@stream-test"
-
-        # A missing credit line is refused, and the message says what is missing.
-        broken = dict(meta, description="No attribution here.")
-        try:
-            safety.check_publishable(cfg, broken)
-            raise AssertionError("expected a credit refusal")
-        except Exception as exc:  # noqa: BLE001 - QueueError
-            text = str(exc)
-            assert "credit" in text, text
-            assert "source link" in text, text
-
-        # A title over 100 characters is refused.
-        long_title = dict(meta, title="x" * 101)
-        try:
-            safety.check_publishable(cfg, long_title)
-            raise AssertionError("expected a title refusal")
-        except Exception as exc:  # noqa: BLE001
-            assert "100" in str(exc), exc
-
-        # A channel removed from the allow-list is refused.
-        no_sources = _Cfg({"allowed_sources": {}, "paths": {"out": tmp, "work": tmp, "queue": f"{tmp}/queue"}}, root=tmp)
-        try:
-            safety.check_publishable(no_sources, meta)
-            raise AssertionError("expected an allow-list refusal")
-        except sources.Refused:
-            pass
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "credit, source link, title length and the allow-list are all enforced"
 
 
 def check_publish_quota_guard():
@@ -1725,54 +2268,6 @@ def check_instagram_stub():
     return "instagram refuses clearly and says what Reels needs"
 
 
-def check_fetch_gate():
-    import shutil
-
-    from . import fetch
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        video, meta = _queue_clip(root)
-
-        # No allow-list entry at all: refused before anything is downloaded.
-        empty = _Cfg(
-            {"allowed_sources": {}, "paths": {"out": tmp, "work": tmp, "queue": f"{tmp}/queue"}},
-            root=tmp,
-        )
-        try:
-            fetch.fetch(empty, "stream-test", "https://youtu.be/abc")
-            raise AssertionError("expected an allow-list refusal")
-        except (sources.Refused, fetch.FetchError) as exc:
-            assert "allowed_sources" in str(exc), exc
-
-        # On the allow-list but without permission_type + proof: also refused.
-        no_proof = _Cfg(
-            {
-                "allowed_sources": {"stream-test": {"credit": "@stream-test"}},
-                "paths": {"out": tmp, "work": tmp, "queue": f"{tmp}/queue"},
-            },
-            root=tmp,
-        )
-        try:
-            fetch.fetch(no_proof, "stream-test", "https://youtu.be/abc")
-            raise AssertionError("expected a permission refusal")
-        except fetch.FetchError as exc:
-            assert "permission_type and proof" in str(exc), exc
-
-        # A non-link is refused up front.
-        cfg = _queue_cfg(tmp)
-        try:
-            fetch.fetch(cfg, "stream-test", "not-a-url")
-            raise AssertionError("expected a bad-URL refusal")
-        except fetch.FetchError as exc:
-            assert "not a link" in str(exc), exc
-
-        # The download is never reached in any of the above.
-        assert video.exists()
-        shutil.rmtree(tmp, ignore_errors=True)
-    return "fetch enforces the allow-list, permission_type + proof, and a real URL"
-
-
 def check_fetch_url_mismatch():
     import shutil
 
@@ -1793,8 +2288,10 @@ def check_fetch_url_mismatch():
         cfg = _queue_cfg(tmp)
         saved_dump, saved_download = fetch._dump_metadata, fetch._download
         downloaded = []
-        fetch._dump_metadata = lambda url, timeout=120: other
-        fetch._download = lambda url, dest, height=1080: downloaded.append(url) or Path(tmp) / "x.mp4"
+        fetch._dump_metadata = lambda url, timeout=120, cookies_from_browser="": other
+        fetch._download = lambda url, dest, height=1080, section=None, cookies_from_browser="": (
+            downloaded.append(url) or Path(tmp) / "x.mp4"
+        )
         try:
             fetch.fetch(cfg, "stream-test", "https://youtu.be/somebodyelse")
             raise AssertionError("expected a mismatch refusal")
@@ -1866,14 +2363,20 @@ def check_fetch_metadata_saved():
             "height": 1080,
         }
 
-        def fake_download(url: str, dest_dir: Path, max_height: int = 1080) -> Path:
+        def fake_download(
+            url: str,
+            dest_dir: Path,
+            max_height: int = 1080,
+            section=None,
+            cookies_from_browser: str = "",
+        ) -> Path:
             dest_dir.mkdir(parents=True, exist_ok=True)
             out = dest_dir / "abc123-A test video.mp4"
             out.write_bytes(b"x")
             return out
 
         saved_dump, saved_dl = fetch._dump_metadata, fetch._download
-        fetch._dump_metadata = lambda url, timeout=120: meta
+        fetch._dump_metadata = lambda url, timeout=120, cookies_from_browser="": meta
         fetch._download = fake_download
         try:
             info = fetch.fetch(cfg, "stream-test", "https://youtu.be/abc123")
@@ -1958,8 +2461,10 @@ def check_fetch_channel_id():
         qcfg.data["allowed_sources"]["stream-test"]["channel_id"] = good_id
         saved_dump, saved_dl = fetch._dump_metadata, fetch._download
         downloaded = []
-        fetch._dump_metadata = lambda url, timeout=120: meta_bad
-        fetch._download = lambda url, dest, height=1080: downloaded.append(url) or Path(tmp) / "x.mp4"
+        fetch._dump_metadata = lambda url, timeout=120, cookies_from_browser="": meta_bad
+        fetch._download = lambda url, dest, height=1080, section=None, cookies_from_browser="": (
+            downloaded.append(url) or Path(tmp) / "x.mp4"
+        )
         try:
             fetch.fetch(qcfg, "stream-test", "https://youtu.be/other")
             raise AssertionError("expected an id-mismatch refusal")
@@ -1973,6 +2478,955 @@ def check_fetch_channel_id():
         assert not downloaded, "an id mismatch must be caught before downloading"
         shutil.rmtree(tmp, ignore_errors=True)
     return "a recorded channel_id is matched exactly; a name match still works without one"
+
+
+def check_fetch_range_parsing():
+    from . import fetch
+
+    assert fetch.parse_timecode("00:01:30") == 90.0
+    assert fetch.parse_timecode("1:30") == 90.0
+    assert fetch.parse_timecode("42") == 42.0
+    for bad in ("", "aa:bb", "00:99:00", "00:00:99", "-5"):
+        try:
+            fetch.parse_timecode(bad)
+            raise AssertionError(f"expected a refusal for {bad!r}")
+        except fetch.FetchError:
+            pass
+
+    assert fetch.parse_range(None, None, 600) is None
+    assert fetch.parse_range("00:00:10", "00:00:40", 600) == (10.0, 40.0)
+    for start, end, duration in (
+        ("00:00:10", None, 600),
+        ("00:00:40", "00:00:10", 600),
+        ("00:00:10", "00:20:00", 600),
+    ):
+        try:
+            fetch.parse_range(start, end, duration)
+            raise AssertionError(f"expected a refusal for {start!r}-{end!r}")
+        except fetch.FetchError:
+            pass
+    return "timecodes parse; backwards, partial and past-the-end ranges are refused"
+
+
+def check_fetch_range_args():
+    from . import fetch
+
+    args = fetch.build_download_args("https://youtu.be/abc", "%(id)s.%(ext)s", 1080, (10, 40))
+    assert "--download-sections" in args, args
+    assert args[args.index("--download-sections") + 1] == "*00:00:10-00:00:40", args
+    assert "--force-keyframes-at-cuts" in args, args
+    assert "height<=1080" in " ".join(args), args
+
+    plain = fetch.build_download_args("https://youtu.be/abc", "%(id)s.%(ext)s", 1080, None)
+    assert "--download-sections" not in plain, plain
+    assert "--force-keyframes-at-cuts" not in plain, plain
+    return "a range downloads only that section, keeps 1080p, and is absent without one"
+
+
+def check_fetch_range_end_to_end():
+    import shutil
+
+    from . import fetch
+
+    meta = {"uploader": "stream-test", "channel": "stream-test", "title": "long", "duration": 5 * 3600}
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp)
+        seen = []
+
+        def fake_download(url, dest, height=1080, section=None, cookies_from_browser=""):
+            seen.append(section)
+            dest = Path(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+            out = dest / "abc-range.mp4"
+            out.write_bytes(b"x")
+            return out
+
+        saved_dump, saved_dl = fetch._dump_metadata, fetch._download
+        fetch._dump_metadata = lambda url, timeout=120, cookies_from_browser="": meta
+        fetch._download = fake_download
+        try:
+            # 5 hours is over the 4h cap, but the 30s range is what is downloaded.
+            info = fetch.fetch(
+                cfg, "stream-test", "https://youtu.be/abc", start="00:00:10", end="00:00:40"
+            )
+            assert seen == [(10.0, 40.0)], seen
+            assert info["duration"] == 30.0, info
+            assert info["range_seconds"] == 30.0, info
+            assert info["source_duration"] == 5 * 3600, info
+
+            # Without a range the same video is refused by the whole-video cap.
+            try:
+                fetch.fetch(cfg, "stream-test", "https://youtu.be/abc")
+                raise AssertionError("expected the whole-video cap to refuse")
+            except fetch.FetchError as exc:
+                assert "hours" in str(exc), exc
+        finally:
+            fetch._dump_metadata, fetch._download = saved_dump, saved_dl
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "the length cap applies to the requested range, not the whole video"
+
+
+def check_fetch_range_filename():
+    import os
+    import time
+
+    from . import fetch
+
+    class Done:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    calls = []
+    ticks = 0
+
+    def fake_run(args, timeout=None):
+        nonlocal ticks
+        calls.append(list(args))
+        template = args[args.index("-o") + 1]
+        name = (
+            template.replace("%(id)s", "vid")
+            .replace("%(title).60s", "title")
+            .replace("%(ext)s", "mp4")
+        )
+        out = Path(name)
+        out.write_bytes(b"x")
+        # Strictly increasing mtime across every write, so "newest .mp4" is
+        # deterministic even after `calls` is cleared between phases.
+        ticks += 1
+        stamp = time.time() + ticks
+        os.utime(out, (stamp, stamp))
+        return Done()
+
+    saved = fetch._run
+    fetch._run = fake_run
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            first = fetch._download("https://youtu.be/abc", dest, section=(7200.0, 7500.0))
+            second = fetch._download("https://youtu.be/abc", dest, section=(7500.0, 7800.0))
+            whole = fetch._download("https://youtu.be/abc", dest)
+
+            assert first.name == "vid-title-02h00m00-02h05m00.mp4", first.name
+            assert second.name == "vid-title-02h05m00-02h10m00.mp4", second.name
+            assert first != second and first.exists() and second.exists(), (first, second)
+            assert whole.name == "vid-title.mp4", whole.name
+
+            assert len(calls) == 3, calls
+            for call in calls:
+                assert "--force-overwrites" in call, call
+            first_template = calls[0][calls[0].index("-o") + 1]
+            assert first_template.endswith("-02h00m00-02h05m00.%(ext)s"), first_template
+            plain_template = calls[2][calls[2].index("-o") + 1]
+            assert plain_template.endswith("-%(title).60s.%(ext)s"), plain_template
+
+            # Re-downloading the same range must run yt-dlp, not be skipped
+            # just because that file already exists.
+            calls.clear()
+            again = fetch._download("https://youtu.be/abc", dest, section=(7200.0, 7500.0))
+            assert calls, "download was skipped because the file already existed"
+            assert again.name == first.name, (again.name, first.name)
+    finally:
+        fetch._run = saved
+    return "the range is in the file name (02h00m00-02h05m00) and existing files never skip it"
+
+
+def check_fetch_cookies():
+    import shutil
+
+    from . import fetch
+
+    # Only the four accepted browser names reach yt-dlp; blank means off.
+    assert fetch.cookies_setting(_Cfg({})) == ""
+    assert fetch.cookies_setting(_Cfg({"fetch": {"cookies_from_browser": "  "}})) == ""
+    assert fetch.cookies_setting(_Cfg({"fetch": {"cookies_from_browser": "Firefox"}})) == "firefox"
+    for browser in ("firefox", "chrome", "edge", "brave"):
+        cfg_one = _Cfg({"fetch": {"cookies_from_browser": browser}})
+        assert fetch.cookies_setting(cfg_one) == browser
+    try:
+        fetch.cookies_setting(_Cfg({"fetch": {"cookies_from_browser": "netscape"}}))
+        raise AssertionError("expected an unknown browser to be refused")
+    except fetch.FetchError as exc:
+        for browser in ("firefox", "chrome", "edge", "brave"):
+            assert browser in str(exc), exc
+
+    # An optional profile rides along as browser:profile and must be a name,
+    # never a path or a ':' list.
+    profiled = _Cfg({"fetch": {"cookies_from_browser": "firefox", "browser_profile": " Work "}})
+    assert fetch.cookies_setting(profiled) == "firefox:Work"
+    for bad_profile in ("../x", "a:b", "a/b", "a\\b", "a\nb"):
+        bad = _Cfg(
+            {"fetch": {"cookies_from_browser": "firefox", "browser_profile": bad_profile}}
+        )
+        try:
+            fetch.cookies_setting(bad)
+            raise AssertionError(f"expected profile {bad_profile!r} to be refused")
+        except fetch.FetchError:
+            pass
+
+    # The CLI value wins for one run, including an explicit empty value (off).
+    assert fetch.cookies_setting(profiled, "chrome") == "chrome:Work"
+    assert fetch.cookies_setting(profiled, "") == ""
+
+    # An unset / whitespace-only config adds exactly nothing to the command line.
+    assert fetch._cookie_args("") == []
+    assert fetch._cookie_args("   ") == []
+    plain = fetch.build_download_args("https://youtu.be/abc", "%(id)s.%(ext)s", 1080)
+    assert "--cookies-from-browser" not in plain, plain
+
+    # When set, only the browser name is handed to yt-dlp, as a separate argv
+    # pair (the cookie jar itself is never read or logged by this module).
+    assert fetch._cookie_args("firefox") == ["--cookies-from-browser", "firefox"]
+    args = fetch.build_download_args("https://youtu.be/abc", "%(id)s.%(ext)s", 1080, None, "edge")
+    assert args[args.index("--cookies-from-browser") + 1] == "edge", args
+    assert args[-1] == "https://youtu.be/abc", args
+    assert "chrome" not in args, args
+
+    # The metadata lookup gets the same flag; without it, nothing changes.
+    class Done:
+        returncode = 0
+        stdout = '{"title": "t"}\n'
+        stderr = ""
+
+    seen = []
+    saved_run, saved_have = fetch._run, fetch.have_ytdlp
+    fetch.have_ytdlp = lambda: (True, "test")
+    fetch._run = lambda argv, timeout=None: seen.append(list(argv)) or Done()
+    try:
+        fetch._dump_metadata("https://youtu.be/abc", cookies_from_browser="chrome")
+        fetch._dump_metadata("https://youtu.be/abc")
+    finally:
+        fetch._run, fetch.have_ytdlp = saved_run, saved_have
+    assert seen[0][seen[0].index("--cookies-from-browser") + 1] == "chrome", seen[0]
+    assert "--cookies-from-browser" not in seen[1], seen[1]
+
+    # fetch() reads fetch.cookies_from_browser and passes it to both steps;
+    # an empty value leaves both calls exactly as before.
+    fake_meta = {"uploader": "stream-test", "channel": "stream-test", "duration": 60, "title": "t"}
+    with tempfile.TemporaryDirectory() as tmp:
+        passed = {}
+
+        def fake_dump(url, timeout=120, cookies_from_browser=""):
+            passed["metadata"] = cookies_from_browser
+            return fake_meta
+
+        def fake_download(url, dest, height=1080, section=None, cookies_from_browser=""):
+            passed["download"] = cookies_from_browser
+            dest = Path(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+            out = dest / "abc.mp4"
+            out.write_bytes(b"x")
+            return out
+
+        saved_dump, saved_dl = fetch._dump_metadata, fetch._download
+        fetch._dump_metadata, fetch._download = fake_dump, fake_download
+        try:
+            on = _queue_cfg(tmp, fetch={"cookies_from_browser": "firefox"})
+            fetch.fetch(on, "stream-test", "https://youtu.be/abc")
+            assert passed == {"metadata": "firefox", "download": "firefox"}, passed
+
+            # The one-run override wins over config, and '' switches cookies off.
+            passed.clear()
+            fetch.fetch(on, "stream-test", "https://youtu.be/abc", cookies_from_browser="chrome")
+            assert passed == {"metadata": "chrome", "download": "chrome"}, passed
+            passed.clear()
+            fetch.fetch(on, "stream-test", "https://youtu.be/abc", cookies_from_browser="")
+            assert passed == {"metadata": "", "download": ""}, passed
+
+            # The optional profile is carried through to both steps.
+            passed.clear()
+            with_profile = _queue_cfg(
+                tmp, fetch={"cookies_from_browser": "firefox", "browser_profile": "Work"}
+            )
+            fetch.fetch(with_profile, "stream-test", "https://youtu.be/abc")
+            assert passed == {"metadata": "firefox:Work", "download": "firefox:Work"}, passed
+
+            passed.clear()
+            off = _queue_cfg(tmp)
+            fetch.fetch(off, "stream-test", "https://youtu.be/abc")
+            assert passed == {"metadata": "", "download": ""}, passed
+        finally:
+            fetch._dump_metadata, fetch._download = saved_dump, saved_dl
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "cookies_from_browser reaches metadata + download only when configured; empty is a no-op"
+
+
+def check_fetch_cookies_cli():
+    import run as runmod
+
+    from . import fetch
+
+    captured = []
+    saved = fetch.fetch
+
+    def fake_fetch(cfg, channel, url, **kwargs):
+        captured.append(kwargs)
+        return {"file": "x.mp4"}
+
+    fetch.fetch = fake_fetch
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({"fetch": {"cookies_from_browser": "firefox"}}), encoding="utf-8"
+            )
+            with_flag = runmod.main(
+                [
+                    "--config", str(cfg_path), "fetch",
+                    "--channel", "stream-test", "--url", "https://youtu.be/abc",
+                    "--cookies-from-browser", "chrome",
+                ]
+            )
+            without_flag = runmod.main(
+                [
+                    "--config", str(cfg_path), "fetch",
+                    "--channel", "stream-test", "--url", "https://youtu.be/abc",
+                ]
+            )
+    finally:
+        fetch.fetch = saved
+
+    assert with_flag == 0 and without_flag == 0, (with_flag, without_flag)
+    assert captured[0]["cookies_from_browser"] == "chrome", captured[0]
+    # Without the flag, None is passed so fetch() falls back to config.
+    assert captured[1]["cookies_from_browser"] is None, captured[1]
+    return "fetch --cookies-from-browser reaches fetch() and overrides config for one run"
+
+
+def check_fetch_cookie_security():
+    import shutil
+
+    from . import fetch
+
+    secret = "SESSION=super-secret-cookie-value"
+    store = "C:\\Users\\someone\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cookies"
+
+    class Failed:
+        returncode = 1
+        stdout = f"trace {secret}\n"
+        stderr = f"ERROR: Failed to decrypt with DPAPI for {store}\n"
+
+    def failing_run(argv, timeout=None):
+        return Failed()
+
+    forbidden = (secret, "super-secret", store, "AppData", "User Data")
+
+    def assert_clean(message: str) -> None:
+        for text in forbidden:
+            assert text not in message, (text, message)
+
+    # Metadata step: yt-dlp's own text (cookie value + store path) never reaches
+    # the message, and the message still names the browser and an alternative.
+    saved_run, saved_have = fetch._run, fetch.have_ytdlp
+    fetch.have_ytdlp = lambda: (True, "test")
+    fetch._run = failing_run
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                fetch._dump_metadata("https://youtu.be/abc", cookies_from_browser="chrome")
+                raise AssertionError("expected a cookie-extraction refusal")
+            except fetch.FetchError as exc:
+                metadata_message = str(exc)
+    finally:
+        fetch._run, fetch.have_ytdlp = saved_run, saved_have
+    assert "chrome" in metadata_message, metadata_message
+    assert "another browser" in metadata_message, metadata_message
+    assert_clean(metadata_message)
+    assert secret not in out.getvalue() + err.getvalue()
+
+    # Download step: the same rule applies.
+    with tempfile.TemporaryDirectory() as tmp:
+        saved_run = fetch._run
+        fetch._run = failing_run
+        download_message = ""
+        quiet = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                try:
+                    fetch._download(
+                        "https://youtu.be/abc", Path(tmp), cookies_from_browser="chrome"
+                    )
+                    raise AssertionError("expected a cookie-extraction refusal")
+                except fetch.FetchError as exc:
+                    download_message = str(exc)
+        finally:
+            fetch._run = saved_run
+        assert "chrome" in download_message, download_message
+        assert "another browser" in download_message, download_message
+        assert_clean(download_message)
+        assert secret not in quiet.getvalue()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # The original symptom gets a safe, actionable hint too.
+    class BotCheck:
+        returncode = 1
+        stdout = ""
+        stderr = "ERROR: [youtube] abc: Sign in to confirm you're not a bot.\n"
+
+    saved_run, saved_have = fetch._run, fetch.have_ytdlp
+    fetch.have_ytdlp = lambda: (True, "test")
+    fetch._run = lambda argv, timeout=None: BotCheck()
+    try:
+        try:
+            fetch._dump_metadata("https://youtu.be/abc", cookies_from_browser="edge")
+            raise AssertionError("expected the bot check to be refused")
+        except fetch.FetchError as exc:
+            bot_message = str(exc)
+    finally:
+        fetch._run, fetch.have_ytdlp = saved_run, saved_have
+    assert "edge" in bot_message and "another browser" in bot_message, bot_message
+    return "cookie failures name the browser, suggest another, and never echo cookie data or paths"
+
+
+def check_watermark_geometry():
+    import shutil
+
+    from . import watermark
+
+    def overlaps(a, b):
+        return (
+            min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(
+            tmp,
+            watermark={"enabled": True, "text": "MY CHANNEL", "size": 40, "opacity": 0.5,
+                       "position": "top-right"},
+        )
+        w, h, seam = 1080, 1920, 864.0
+        bands = watermark.reserved_bands(
+            w, h, cfg, seam=seam, hook_on=True, caption_on=True, credit_on=True
+        )
+        assert bands, "expected the hook/caption/credit bands"
+
+        spot = watermark.spot_for(
+            cfg, w, h, seam=seam, hook_on=True, caption_on=True, credit_on=True
+        )
+        assert spot.clear, "the requested corner should be moved clear of every band"
+        assert spot.position == "top-right", f"top-right should win, got {spot.position}"
+        assert spot.y > watermark.MARGIN, "the top-right box should slide below the hook band"
+        rect = (spot.x, spot.y, spot.x + spot.w, spot.y + spot.h)
+        assert 0 <= spot.x and 0 <= spot.y and spot.x + spot.w <= w and spot.y + spot.h <= h, spot
+        assert not any(overlaps(rect, band) for band in bands), (rect, bands)
+
+        # Every supported position still lands inside the frame.
+        for position in watermark.POSITIONS:
+            placed = watermark.place(w, h, 200, 40, position, [], margin=watermark.MARGIN)
+            assert 0 <= placed.x and 0 <= placed.y, (position, placed)
+            assert placed.x + placed.w <= w and placed.y + placed.h <= h, (position, placed)
+
+        assert watermark.alpha(0.6) == "&H66", watermark.alpha(0.6)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "the watermark clears the hook/caption/credit bands and never leaves the frame"
+
+
+def check_watermark_settings():
+    import shutil
+
+    from . import watermark
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp)
+        assert watermark.settings(cfg).enabled is False
+
+        empty = _queue_cfg(tmp, watermark={"enabled": True, "text": "", "image": ""})
+        assert watermark.settings(empty).enabled is False, "an empty watermark must be a no-op"
+
+        bad_path = _queue_cfg(tmp, watermark={"enabled": True, "image": "../secret.png"})
+        assert watermark.settings(bad_path).image is None, "traversal must be refused"
+
+        clamped = _queue_cfg(
+            tmp,
+            watermark={"enabled": True, "text": "x", "opacity": 5, "size": 1,
+                       "position": "middle"},
+        )
+        conf = watermark.settings(clamped)
+        assert conf.opacity == 1.0, conf
+        assert conf.size == watermark.SIZE_MIN, conf
+        assert conf.position == "top-right", conf
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "watermark config is clamped; empty, traversal and bad positions are handled"
+
+
+def check_watermark_ass():
+    from . import captions
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _Cfg({"video": {"width": 1080, "height": 1920}}, root=tmp)
+        out = captions.build_ass(
+            [{"word": "hello", "start": 0.2, "end": 0.6}],
+            Path(tmp) / "wm.ass",
+            cfg,
+            seam=864.0,
+            hook="five word hook here",
+            credit="credit @chan",
+            duration=30.0,
+            watermark={"text": "MY CHANNEL", "size": 28, "opacity": 0.6, "position": "top-right"},
+        )
+        text = out.read_text(encoding="utf-8")
+        assert "Style: Watermark" in text, text
+        assert "Dialogue: -1," in text, text
+        assert "\\alpha&H66" in text, text
+        assert "MY CHANNEL" in text, text
+    return "the text watermark is written on layer -1 with its opacity"
+
+
+def check_sfx_selection():
+    import shutil
+
+    from . import sfx
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp, sfx={"enabled": True, "volume": 0.5, "max_per_clip": 2})
+        assert sfx.files(cfg) == [], "an empty folder must yield no effects"
+        assert sfx.choose(cfg, [], [(1.0, 2.0)]) == [], "no files must be a no-op"
+
+        folder = Path(tmp) / "assets" / "sfx"
+        folder.mkdir(parents=True, exist_ok=True)
+        one = folder / "a.mp3"
+        two = folder / "b.wav"
+        one.write_bytes(b"x")
+        two.write_bytes(b"x")
+        pool = sfx.files(cfg)
+        assert len(pool) == 2, pool
+
+        import random
+
+        picked = sfx.choose(cfg, pool, [(0.5, 1.0), (1.5, 0.5)], hook=True, rng=random.Random(0))
+        assert len(picked) == 2, picked
+        assert picked[0]["at"] == sfx.HOOK_AT, picked
+        assert all(item["path"] in pool for item in picked), picked
+
+        loud = _queue_cfg(tmp, sfx={"enabled": True, "volume": 9, "max_per_clip": 1})
+        assert sfx.volume(loud) == sfx.MAX_VOLUME, sfx.volume(loud)
+
+        inputs, chain = sfx.mix_graph(cfg, picked, "[vo]", 2)
+        assert inputs[:2] == ["-i", str(picked[0]["path"])], inputs
+        assert "amix" in chain and "[aout]" in chain, chain
+
+        off = _queue_cfg(tmp, sfx={"enabled": False, "volume": 0.5, "max_per_clip": 2})
+        assert sfx.choose(off, pool, [(1.0, 1.0)]) == [], "disabled must be a no-op"
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "effects respect the folder, max_per_clip and the volume ceiling"
+
+
+def check_sfx_peaks():
+    from . import sfx
+
+    series = [(1.0, 0.10), (2.0, 0.90), (3.0, 0.80), (10.0, 1.00)]
+    peaks = sfx.peak_times(series, 1.0, 5.0, 2)
+    assert peaks == [1.0, 2.0], peaks
+    assert sfx.peak_times(series, 20.0, 5.0, 2) == [], "no samples inside the window"
+    return "loudness peaks inside the clip window become effect moments"
+
+
+def check_menu_logo():
+    import os
+
+    import menu
+
+    ascii_logo = menu.render_logo(False)
+    assert "#" in ascii_logo, ascii_logo
+    assert "\x1b[" not in ascii_logo, ascii_logo
+    assert "█" not in ascii_logo, ascii_logo
+
+    rich_logo = menu.render_logo(True)
+    assert "█" in rich_logo, rich_logo
+    assert "\x1b[38;2;" in rich_logo, rich_logo
+    assert rich_logo.count("\x1b[0m") > 10, rich_logo
+
+    menu_text = menu.render_menu(False, status="channels: 2 | pending clips: 1")
+    assert "A U T O   S H O R T S   S T U D I O" in menu_text, menu_text
+    assert "channels: 2 | pending clips: 1" in menu_text, menu_text
+    assert "[1] Make clips from a LINK" in menu_text, menu_text
+    assert "[0] Exit" in menu_text, menu_text
+    assert "\x1b[" not in menu_text, menu_text
+
+    saved = os.environ.pop("NO_COLOR", None)
+    try:
+        assert menu.rich_allowed(True, True) is True
+        os.environ["NO_COLOR"] = "1"
+        assert menu.rich_allowed(True, True) is False
+    finally:
+        if saved is None:
+            os.environ.pop("NO_COLOR", None)
+        else:
+            os.environ["NO_COLOR"] = saved
+    assert menu.rich_allowed(True, False) is False
+    assert menu.rich_allowed(False, True) is False
+    return "the rich block logo falls back to plain ASCII without ANSI; NO_COLOR wins"
+
+
+def check_menu_logo_bitmaps():
+    import menu
+
+    expected = {
+        "R": ("####.", "#...#", "####.", "#..#.", "#...#"),
+        "K": ("#...#", "#..#.", "###..", "#..#.", "#...#"),
+        "S": (".####", "#....", ".###.", "....#", "####."),
+        "H": ("#...#", "#...#", "#####", "#...#", "#...#"),
+        "O": (".###.", "#...#", "#...#", "#...#", ".###."),
+        "T": ("#####", "..#..", "..#..", "..#..", "..#.."),
+    }
+    assert menu._GLYPHS == expected, menu._GLYPHS
+    assert menu.LOGO_LINES == ("RRK", "SHORTS"), menu.LOGO_LINES
+
+    ascii_logo = menu.render_logo(False)
+    assert "\x1b[" not in ascii_logo, ascii_logo
+    rows = ascii_logo.splitlines()
+    assert len(rows) == 11, (len(rows), rows)
+    assert rows[5] == "", rows  # one blank row between the two logo lines
+
+    def rendered(letter: str) -> list[str]:
+        return [
+            "".join("##" if pixel == "#" else "  " for pixel in bitmap_row)
+            for bitmap_row in expected[letter]
+        ]
+
+    for line_index, word in enumerate(menu.LOGO_LINES):
+        offset = line_index * 6  # five letter rows + one blank row
+        for letter in word:
+            pattern = rendered(letter)
+            for row_index in range(5):
+                target = rows[offset + row_index]
+                assert pattern[row_index] in target, (
+                    letter,
+                    row_index,
+                    pattern[row_index],
+                    target,
+                )
+
+    assert all(len(line) <= 80 for line in rows), [len(line) for line in rows]
+    assert max(len(line) for line in rows) == 70, max(len(line) for line in rows)
+
+    assert menu.gradient_color(0.0) == (255, 60, 172), menu.gradient_color(0.0)
+    assert menu.gradient_color(0.5) == (150, 0, 210), menu.gradient_color(0.5)
+    assert menu.gradient_color(1.0) == (43, 134, 255), menu.gradient_color(1.0)
+    rich = menu.render_logo(True)
+    assert "█" in rich and "\x1b[38;2;255;60;172m" in rich, rich
+    assert "\x1b[38;2;43;134;255m" in rich, rich  # the last filled pixel is blue
+    assert "\x1b[38;2;48;0;74m" in rich, rich  # dark-purple drop shadow
+    return "the exact 5x5 bitmaps render in two lines, no line wider than 80 columns"
+
+
+def check_menu_plain_look():
+    import menu
+
+    status = menu.render_status(False, {"channels": 2, "clips": 3})
+    text = menu.render_menu(False, status=status)
+    lines = text.splitlines()
+    assert all(len(line) <= 80 for line in lines), [
+        (len(line), line) for line in lines if len(line) > 80
+    ]
+    bad = [
+        (index, line)
+        for index, line in enumerate(lines)
+        if any(ord(ch) > 127 for ch in line)
+    ]
+    assert not bad, bad
+    assert "MENU" in text, text
+    assert "Make clips from a LINK - paste a YouTube link" in text, text
+    assert "channels: 2 | clips ready: 3" in status, status
+
+    prompt = menu.prompt_text(False)
+    assert prompt.startswith("> Type a number and press Enter"), prompt
+    assert all(ord(ch) < 128 for ch in prompt), prompt
+    assert menu.message_text("OK", False, "done") == "[OK] done"
+    assert menu.message_text("X", False, "bad") == "[X] bad"
+    assert menu.message_text("!", False, "hmm") == "[!] hmm"
+
+    rich_status = menu.render_status(True, {"channels": 2, "clips": 3})
+    assert "\x1b[48;2;" in rich_status and "clips ready 3" in rich_status, rich_status
+    assert "✔" in menu.message_text("OK", True, "done")
+    assert "✖" in menu.message_text("X", True, "bad")
+    return "plain fallback is ASCII-only, <=80 columns, with [OK]/[X]/[!] messages"
+
+
+def check_game_skip_override():
+    from . import clip
+
+    moments = [{"start": 0.0, "length": 20.0, "end": 20.0}]
+    cfg = _Cfg(
+        {"moments": {"require_game": True}, "llm": {"provider": "gemini", "model": "x"}}
+    )
+    frames: list[list[str]] = []
+    calls: list[tuple] = []
+
+    def fake_ffmpeg(args):
+        frames.append(list(args))
+        Path(args[-1]).write_bytes(b"jpg")
+
+    def fake_json(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"game": True}
+
+    saved_ffmpeg = clip.ffmpeg
+    saved_available, saved_json = clip.llm.available, clip.llm.chat_json
+    clip.ffmpeg = fake_ffmpeg
+    clip.llm.available = lambda cfg: True
+    clip.llm.chat_json = fake_json
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            kept = clip.filter_game_moments(
+                moments, Path("source.mp4"), cfg, Path(tmp), require_game=False
+            )
+    finally:
+        clip.ffmpeg = saved_ffmpeg
+        clip.llm.available, clip.llm.chat_json = saved_available, saved_json
+
+    assert kept == moments, kept
+    assert not frames and not calls, (frames, calls)
+    return "--no-game-check skips frame extraction and the LLM for that run"
+
+
+def check_clip_no_game_check_flag():
+    import contextlib
+    import io
+
+    import run as runmod
+
+    from . import clip
+
+    captured = []
+    saved = clip.clip_video
+    clip.clip_video = lambda *args, **kwargs: captured.append(kwargs) or [{"file": "x.mp4"}]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            source = Path(tmp) / "x.mp4"
+            source.write_bytes(b"x")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                skipped = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                        "--no-game-check",
+                    ]
+                )
+                defaulted = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                    ]
+                )
+    finally:
+        clip.clip_video = saved
+
+    assert skipped == 0 and defaulted == 0, (skipped, defaulted)
+    assert captured[0]["require_game"] is False, captured[0]
+    assert captured[1]["require_game"] is None, captured[1]
+    return "clip --no-game-check passes require_game=False for that run only"
+
+
+def check_menu_no_game_check():
+    import builtins
+    import subprocess
+
+    import menu
+
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "video.mp4"
+        source.write_bytes(b"x")
+
+        def run_with(answer: str) -> list[list[str]]:
+            calls: list[list[str]] = []
+
+            def fake_run(args):
+                calls.append(list(args))
+                return subprocess.CompletedProcess(args, 0, json.dumps([]), "")
+
+            answers = iter([str(source), "stream-test", answer])
+            saved_run, saved_input = menu.run_command, builtins.input
+            menu.run_command = fake_run
+            builtins.input = lambda prompt="": next(answers)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    menu.action_file()
+            finally:
+                menu.run_command, builtins.input = saved_run, saved_input
+            return calls
+
+        no_game = run_with("N")
+        default_yes = run_with("")
+
+    assert no_game[0] == [
+        "clip",
+        "--file",
+        str(source),
+        "--channel",
+        "stream-test",
+        "--no-game-check",
+    ], no_game
+    assert default_yes[0] == [
+        "clip",
+        "--file",
+        str(source),
+        "--channel",
+        "stream-test",
+    ], default_yes
+    return "the menu asks about gameplay; N adds --no-game-check, default Y does not"
+
+
+def check_menu_link_flow():
+    import builtins
+    import subprocess
+
+    import menu
+
+    calls = []
+    fetch_json = json.dumps(
+        {"file": r"C:\videos\exact-download.mp4", "title": "x"}, indent=2
+    )
+    clip_json = json.dumps(
+        [{"file": r"C:\out\clip1.mp4"}, {"file": r"C:\out\clip2.mp4"}], indent=2
+    )
+
+    def fake_run(args):
+        calls.append(list(args))
+        if args[0] == "fetch":
+            return subprocess.CompletedProcess(
+                args, 0, "[  0.1s] downloading\n" + fetch_json, ""
+            )
+        return subprocess.CompletedProcess(args, 0, "[  0.2s] clipping\n" + clip_json, "")
+
+    answers = iter(["stream-test", "https://youtu.be/abc", "02:00:00", "02:05:00", "Y"])
+    saved_run, saved_input = menu.run_command, builtins.input
+    menu.run_command = fake_run
+    builtins.input = lambda prompt="": next(answers)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            menu.action_link()
+    finally:
+        menu.run_command, builtins.input = saved_run, saved_input
+
+    assert calls[0][0] == "fetch", calls
+    assert calls[0][-4:] == ["--start", "02:00:00", "--end", "02:05:00"], calls[0]
+    assert calls[1] == [
+        "clip",
+        "--file",
+        r"C:\videos\exact-download.mp4",
+        "--channel",
+        "stream-test",
+    ], calls[1]
+    text = out.getvalue()
+    assert "exact-download.mp4" in text, text
+    assert "clip1.mp4" in text and "clip2.mp4" in text, text
+    return "link flow clips exactly the file fetch returned, then lists the clip names"
+
+
+def check_menu_file_path():
+    import builtins
+    import subprocess
+
+    import menu
+
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "my video.mp4"
+        source.write_bytes(b"x")
+        calls = []
+
+        def fake_run(args):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps([{"file": str(Path(tmp) / "clip1.mp4")}]), ""
+            )
+
+        answers = iter([f'  "{source}"  ', "stream-test", "Y"])
+        saved_run, saved_input = menu.run_command, builtins.input
+        menu.run_command = fake_run
+        builtins.input = lambda prompt="": next(answers)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                menu.action_file()
+        finally:
+            menu.run_command, builtins.input = saved_run, saved_input
+
+    assert calls == [
+        ["clip", "--file", str(source), "--channel", "stream-test"]
+    ], calls
+    return "a pasted or dragged file path has its surrounding quotes stripped"
+
+
+def check_menu_upload_templates():
+    import builtins
+    import subprocess
+
+    import menu
+
+    clip = Path("clip1.mp4")
+    calls = []
+
+    def fake_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "https://youtube.com/shorts/x", "")
+
+    saved = (
+        menu.out_clips,
+        menu.upload_templates,
+        menu.run_command,
+        builtins.input,
+    )
+    menu.out_clips = lambda: [clip]
+    menu.upload_templates = lambda: [
+        {"name": "YT Private", "platform": "youtube", "privacy": "private"}
+    ]
+    menu.run_command = fake_run
+    answers = iter(["1", "1"])
+    builtins.input = lambda prompt="": next(answers)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_upload()
+    finally:
+        (
+            menu.out_clips,
+            menu.upload_templates,
+            menu.run_command,
+            builtins.input,
+        ) = saved
+
+    assert calls == [
+        ["upload", "--file", str(clip), "--template", "YT Private"]
+    ], calls
+    return "the upload menu lists templates + clips and uploads the chosen pair"
+
+
+def check_menu_loop():
+    import builtins
+
+    import menu
+
+    saved_rich, saved_clear, saved_input, saved_title = (
+        menu.rich_supported,
+        menu.clear_screen,
+        builtins.input,
+        menu.set_title,
+    )
+    menu.rich_supported = lambda: False
+    menu.clear_screen = lambda rich: None
+    menu.set_title = lambda: None
+    builtins.input = lambda prompt="": "0"
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = menu.main()
+    finally:
+        menu.rich_supported, menu.clear_screen, builtins.input, menu.set_title = (
+            saved_rich,
+            saved_clear,
+            saved_input,
+            saved_title,
+        )
+    assert code == 0, code
+    text = out.getvalue()
+    assert "A U T O   S H O R T S   S T U D I O" in text, text
+    assert "[1] Make clips from a LINK" in text, text
+    assert "\x1b[" not in text, text
+    return "the menu redraws the ASCII logo and exits cleanly on 0"
 
 
 CHECKS: list[tuple[str, object]] = [
@@ -1989,10 +3443,13 @@ CHECKS: list[tuple[str, object]] = [
     ("script validation", check_script_validation),
     ("caption timing", check_captions),
     ("caption style", check_caption_style),
+    ("caption position", check_caption_position),
+    ("caption two lines", check_caption_two_lines),
     ("youtube request body", check_upload_body),
     ("youtube error hints", check_upload_error_hints),
     ("google sign-in hints", check_signin_error_hints),
     ("upload records sidecar", check_upload_records_sidecar),
+    ("upload templates", check_upload_templates),
     ("clip moment picker", check_clip_starts),
     ("clip sentence snap", check_sentence_snap),
     ("clip transcription probe", check_transcribe_probe),
@@ -2000,10 +3457,13 @@ CHECKS: list[tuple[str, object]] = [
     ("clip hook + credit ass", check_hook_credit_ass),
     ("clip credit metadata", check_clip_credit_meta),
     ("clip allow-list lookup", check_sources_lookup),
-    ("clip allow-list refusal", check_sources_refusal),
+    ("clip unknown channel allowed", check_sources_unknown),
     ("clip 20-60s window", check_clip_window),
     ("clip facecam box", check_clip_facecam),
     ("clip layouts", check_clip_layouts),
+    ("card layout", check_card_layout),
+    ("layout preview", check_layout_preview),
+    ("clip style flag", check_style_flag),
     ("clip split geometry", check_split_geometry),
     ("clip facecam scoring", check_facecam_scoring),
     ("clip metadata fallback", check_clip_meta_fallback),
@@ -2013,26 +3473,50 @@ CHECKS: list[tuple[str, object]] = [
     ("moments chat stub", check_moment_chat_stub),
     ("moments transcript windows", check_transcript_windows),
     ("moments transcript cache", check_transcript_cache),
+    ("transcribe settings", check_transcribe_settings),
+    ("translit to roman", check_translit),
+    ("whisper transcribes, never translates", check_transcribe_mocked_whisper),
+    ("clip prompts keep language", check_clip_prompt_language),
+    ("game footage filter", check_game_filter),
+    ("game skip override", check_game_skip_override),
+    ("clip no-game-check flag", check_clip_no_game_check_flag),
+    ("menu no-game-check", check_menu_no_game_check),
+    ("clip hook flag", check_clip_hook_flag),
+    ("clip relative path flags", check_clip_relative_paths),
+    ("render absolute ffmpeg inputs", check_render_absolute_inputs),
+    ("caption script font", check_caption_script_font),
+    ("caption fill gaps", check_caption_fill_gaps),
+    ("caption coverage", check_caption_coverage),
     ("rerender id lookup", check_rerender_id_lookup),
     ("rerender missing sidecar fields", check_rerender_missing_fields),
-    ("rerender allow-list gate", check_rerender_allow_list),
     ("rerender makes no network call", check_rerender_no_network),
-    ("queue state changes", check_queue_states),
-    ("queue ambiguous ids", check_queue_ambiguous_ids),
-    ("queue superseded versions", check_queue_supersede),
-    ("queue unapproved is not uploaded", check_queue_not_approved_no_upload),
-    ("queue no double upload", check_queue_no_double_upload),
-    ("publish requires permission + proof", check_permission_required),
-    ("publish credit/link/title checks", check_publish_checks),
     ("publish quota guard", check_publish_quota_guard),
     ("publish youtube api is mocked", check_publish_mocked_api),
     ("publish instagram stub", check_instagram_stub),
-    ("fetch allow-list + permission gate", check_fetch_gate),
     ("fetch url/channel mismatch", check_fetch_url_mismatch),
     ("fetch live stream + length cap", check_fetch_live_and_length),
     ("fetch saves metadata", check_fetch_metadata_saved),
     ("fetch caps quality at 1080p", check_fetch_format_cap),
     ("fetch channel_id is exact", check_fetch_channel_id),
+    ("fetch range parsing", check_fetch_range_parsing),
+    ("fetch range download args", check_fetch_range_args),
+    ("fetch range caps the range", check_fetch_range_end_to_end),
+    ("fetch range filename", check_fetch_range_filename),
+    ("fetch browser cookies", check_fetch_cookies),
+    ("fetch cookies cli override", check_fetch_cookies_cli),
+    ("fetch cookie failures never leak", check_fetch_cookie_security),
+    ("watermark geometry", check_watermark_geometry),
+    ("watermark settings", check_watermark_settings),
+    ("watermark ass layer", check_watermark_ass),
+    ("sfx selection", check_sfx_selection),
+    ("sfx peak moments", check_sfx_peaks),
+    ("menu ascii fallback logo", check_menu_logo),
+    ("menu logo bitmaps", check_menu_logo_bitmaps),
+    ("menu plain look", check_menu_plain_look),
+    ("menu link flow", check_menu_link_flow),
+    ("menu dragged file path", check_menu_file_path),
+    ("menu upload templates", check_menu_upload_templates),
+    ("menu loop exits on 0", check_menu_loop),
 ]
 
 
@@ -2050,7 +3534,10 @@ def run(verbose: bool = True) -> int:
                     detail = fn()
             except Exception as exc:  # noqa: BLE001 - a check must never abort the run
                 failures += 1
-                print(f"  {FAIL}  {name}  -> {type(exc).__name__}: {exc}")
+                # The Windows console is cp1252; a check that fails on Devanagari
+                # text must still report the failure instead of raising here.
+                message = f"  {FAIL}  {name}  -> {type(exc).__name__}: {exc}"
+                print(message.encode("ascii", "backslashreplace").decode("ascii"))
             else:
                 if verbose:
                     print(f"  {PASS}  {name}  -> {detail}")

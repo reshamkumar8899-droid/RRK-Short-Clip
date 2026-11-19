@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from pipeline import ideas as ideasmod  # noqa: E402
-from pipeline import llm, state, tts, upload as uploadmod  # noqa: E402
+from pipeline import llm, state, tts  # noqa: E402
 from pipeline.config import load_config  # noqa: E402
 from pipeline.make import make  # noqa: E402
 from pipeline.util import has_encoder, has_filter, log, run, warn  # noqa: E402
@@ -134,6 +134,23 @@ def cmd_doctor(cfg, args) -> int:
     tracks = [p for p in music.glob("*") if p.suffix.lower() in (".mp3", ".m4a", ".wav", ".ogg")] if music.exists() else []
     note("background music", bool(tracks), f"drop .mp3 files in {music}")
 
+    # Watermark and sound effects are optional; report the mode and the pool size.
+    from pipeline import sfx as sfxmod
+    from pipeline import watermark as watermarkmod
+
+    wm = watermarkmod.settings(cfg)
+    if bool(cfg("watermark.enabled", False)) and not wm.enabled:
+        note("watermark", False, "enabled, but it has no usable text or image in assets/watermark")
+    else:
+        note(f"watermark ({wm.mode})", True)
+
+    effects = sfxmod.count(cfg)
+    if sfxmod.enabled(cfg):
+        note(f"sound effects ({effects} files)", effects > 0,
+             "sfx.enabled is true but assets/sfx is empty - drop royalty-free .mp3/.wav files there")
+    else:
+        note(f"sound effects (disabled, {effects} files)", True)
+
     print("youtube (only needed for --upload)")
     secrets = cfg.file("upload.client_secrets", "secrets/client_secret.json")
     token = cfg.file("upload.token", "secrets/token.json")
@@ -223,30 +240,62 @@ def cmd_batch(cfg, args) -> int:
 
 
 def cmd_upload(cfg, args) -> int:
+    from pipeline import templates as templatesmod
+    from publishers import get_publisher
+
     path = Path(args.file)
     if not path.exists():
         warn(f"no such file: {path}")
         return 1
     sidecar = path.with_suffix(".json")
     if sidecar.exists():
-        meta = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+        try:
+            meta = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+        except ValueError as exc:
+            warn(f"could not read {sidecar.name}: {exc}")
+            return 1
     else:
         meta = {"title": path.stem, "description": "#Shorts", "tags": []}
+
+    template = (
+        templatesmod.find(cfg, args.template)
+        if args.template
+        else templatesmod.load(cfg)[0]
+    )
+    if template is None:
+        warn(
+            f"unknown upload template {args.template!r}. Available: "
+            + ", ".join(templatesmod.names(cfg))
+        )
+        return 1
+    meta = templatesmod.apply(meta, template)
+    meta["file"] = str(path)
+    privacy = (
+        args.privacy
+        or str(template.get("privacy") or "").strip()
+        or cfg("upload.privacy", "private")
+    )
+    platform = str(template.get("platform") or "youtube")
+
     try:
-        video_id = uploadmod.upload(path, meta, cfg, args.privacy)
-    except Exception as exc:  # noqa: BLE001 - a missing token is a message, not a traceback
-        warn(f"upload failed: {exc}")
+        publisher = get_publisher(cfg, platform)
+        result = publisher.publish(meta, dry_run=args.dry_run, privacy=privacy)
+    except (ValueError, RuntimeError) as exc:
+        warn(str(exc))
         return 1
 
-    # Record what went out: without this the only trace of an upload is the log line.
-    meta["video_id"] = video_id
-    meta["url"] = f"https://youtube.com/shorts/{video_id}"
-    meta["privacy"] = args.privacy or cfg("upload.privacy", "public")
+    if result.dry_run:
+        print(f"DRY RUN - nothing was uploaded: {result.detail}")
+        print(json.dumps(result.as_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    meta["video_id"] = result.video_id
+    meta["url"] = result.url
+    meta["privacy"] = result.privacy
     meta["uploaded_at"] = datetime.now().isoformat(timespec="seconds")
     sidecar.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    print(meta["url"])
-    print(f"studio: https://studio.youtube.com/video/{video_id}/edit")
+    print(result.url or result.detail)
+    print(f"studio: https://studio.youtube.com/video/{result.video_id}/edit")
     return 0
 
 
@@ -278,9 +327,10 @@ def cmd_clip(cfg, args) -> int:
             split_ratio=args.split_ratio,
             bottom=args.bottom,
             do_captions=False if args.captions == "off" else None,
-            do_upload=args.upload,
-            privacy=args.privacy,
             keep_work=args.keep_work,
+            forced_hook=args.hook,
+            style=args.style,
+            require_game=False if args.no_game_check else None,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
@@ -323,83 +373,6 @@ def cmd_rerender(cfg, args) -> int:
     return 0
 
 
-def cmd_queue(cfg, args) -> int:
-    from pipeline import queue as queuemod
-
-    action = args.queue_action
-
-    if action == "list":
-        rows = queuemod.entries(cfg)
-        if not rows:
-            print("the queue is empty - run `run.py clip` to add a clip")
-            return 0
-        print(f"{'id':52s} {'status':11s} {'len':>6s}  channel / hook")
-        for row in rows:
-            length = f"{row['duration']:.1f}s" if isinstance(row["duration"], (int, float)) else "-"
-            tail = row["channel"] or "-"
-            if row["hook"]:
-                tail += f'  | {row["hook"]}'
-            if row["version"] and int(row["version"]) > 1:
-                tail += f"  (v{row['version']})"
-            print(f"{row['id']:52s} {row['status']:11s} {length:>6s}  {tail}")
-        return 0
-
-    if action == "publish":
-        return _publish_one(cfg, args)
-
-    try:
-        if action == "approve":
-            queuemod.approve(cfg, args.clip_id, permission_type=args.permission_type, proof=args.proof)
-        elif action == "reject":
-            queuemod.reject(cfg, args.clip_id, reason=args.reason)
-        else:
-            print(f"unknown queue action {action!r}")
-            return 2
-    except (queuemod.QueueError, ValueError) as exc:
-        warn(str(exc))
-        return 1
-    return 0
-
-
-def _publish_one(cfg, args) -> int:
-    from pipeline import queue as queuemod, safety
-    from publishers import get_publisher
-
-    try:
-        entry = queuemod.find(cfg, args.clip_id)
-        if entry["status"] != "approved":
-            raise queuemod.QueueError(
-                f"{entry['id']} is {entry['status']}, not approved - nothing is uploaded until a "
-                f"clip is approved (`run.py queue approve {entry['id']}`)"
-            )
-
-        # Re-check everything at publish time: config.json may have changed since approval.
-        safety.check_publishable(cfg, entry["meta"], stage="publish")
-        channel = entry["meta"].get("channel", "")
-        if not safety.permission_ok(cfg, channel):
-            raise queuemod.QueueError(
-                f"{channel} no longer carries permission_type + proof in allowed_sources - "
-                "publishing refused"
-            )
-
-        publisher = get_publisher(cfg, args.platform)
-        result = publisher.publish(entry["meta"], dry_run=args.dry_run, privacy=args.privacy)
-    except (ValueError, RuntimeError) as exc:
-        warn(str(exc))
-        return 1
-
-    if result.dry_run:
-        print(f"DRY RUN - nothing was uploaded: {result.detail}")
-        print(json.dumps(result.as_dict(), indent=2, ensure_ascii=False))
-        return 0
-
-    queuemod.mark_uploaded(
-        cfg, entry["id"], result.platform, result.video_id, result.url, result.privacy
-    )
-    print(result.url or result.detail)
-    return 0
-
-
 def cmd_fetch(cfg, args) -> int:
     from pipeline import fetch as fetchmod
 
@@ -410,6 +383,9 @@ def cmd_fetch(cfg, args) -> int:
             args.url,
             do_clip=args.clip,
             max_hours=args.max_hours,
+            start=args.start,
+            end=args.end,
+            cookies_from_browser=args.cookies_from_browser,
         )
     except (fetchmod.FetchError, FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
@@ -448,7 +424,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("upload", help="upload an existing mp4 (+ .json sidecar)")
     p.add_argument("--file", required=True)
+    p.add_argument("--template", default="", help="name from upload.templates in config.json")
     p.add_argument("--privacy", choices=["public", "unlisted", "private"], default=None)
+    p.add_argument("--dry-run", action="store_true",
+                   help="show what would be uploaded without sending anything")
 
     p = sub.add_parser("voices", help="list edge-tts voices")
     p.add_argument("--filter", default="en-US")
@@ -457,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("clip", help="cut vertical shorts out of one long video")
     p.add_argument("--file", required=True, help="source video you own or may use")
-    p.add_argument("--channel", default="", help="streamer name; must be listed in allowed_sources")
+    p.add_argument("--channel", default="", help="streamer name (optional metadata/credit)")
     p.add_argument("--count", type=int, default=0, help="how many clips (default: clips_per_video in config.json)")
     p.add_argument("--min-len", type=float, default=20.0, help="shortest clip in seconds")
     p.add_argument("--max-len", type=float, default=60.0, help="longest clip in seconds")
@@ -468,8 +447,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="creator pane share of the frame (default: split_ratio in config.json)")
     p.add_argument("--bottom", default="", help="loop this video (muted) as the game pane")
     p.add_argument("--captions", choices=["auto", "off"], default="auto", help="auto = use faster-whisper if installed")
-    p.add_argument("--upload", action="store_true")
-    p.add_argument("--privacy", choices=["public", "unlisted", "private"], default=None)
+    p.add_argument("--hook", default="", help="force this hook text on every clip in this run")
+    p.add_argument("--style", choices=["card", "plain"], default=None,
+                   help="layout style (default: layout.style in config.json, card)")
+    p.add_argument("--no-game-check", action="store_true",
+                   help="skip the game-footage check for this run (same as moments.require_game=false)")
     p.add_argument("--keep-work", action="store_true")
 
     p = sub.add_parser("rerender", help="rebuild one clip with new framing (no LLM, no new moment search)")
@@ -483,33 +465,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--captions", dest="captions_on", action="store_true", default=None,
                    help="force karaoke captions on")
 
-    p = sub.add_parser("queue", help="approve clips and publish approved ones")
-    p.add_argument("queue_action", nargs="?", choices=["list", "approve", "reject", "publish"],
-                   help="list / approve <id> / reject <id> / publish <id>")
-    p.add_argument("clip_id", nargs="?", default="", help="the clip id shown by `queue list`")
-    p.add_argument("--reason", default="", help="why it was rejected (kept with the clip)")
-    p.add_argument("--permission-type", default="", choices=["", "campaign", "written", "public_policy"],
-                   help="record the permission at approval time, when config.json has none yet")
-    p.add_argument("--proof", default="", help="where the permission lives (URL or note)")
-    p.add_argument("--platform", default="youtube", help="where to publish (default youtube)")
-    p.add_argument("--privacy", choices=["public", "unlisted", "private"], default=None)
-    p.add_argument("--dry-run", action="store_true",
-                   help="run every check and report what would happen, without uploading")
-
-    p = sub.add_parser("fetch", help="download one video from an allowed channel, then optionally clip it")
-    p.add_argument("--channel", required=True, help="must be in allowed_sources with permission_type + proof")
+    p = sub.add_parser("fetch", help="download one video, then optionally clip it")
+    p.add_argument("--channel", required=True, help="streamer name; the link must belong to it")
     p.add_argument("--url", required=True, help="the video link; must belong to --channel")
-    p.add_argument("--clip", action="store_true", help="run the clip pipeline on the download and queue the results")
+    p.add_argument("--clip", action="store_true", help="run the clip pipeline on the download; results go to out/")
     p.add_argument("--max-hours", type=float, default=None,
                    help="refuse anything longer than this (default: fetch.max_hours, 4)")
+    p.add_argument("--start", default=None,
+                   help="download only from this timecode (HH:MM:SS); needs --end")
+    p.add_argument("--end", default=None,
+                   help="download only up to this timecode (HH:MM:SS); needs --start")
+    p.add_argument("--cookies-from-browser", default=None, metavar="NAME",
+                   help="use a signed-in browser's cookies for this run "
+                        "(firefox, chrome, edge or brave); overrides fetch.cookies_from_browser")
 
     args = parser.parse_args(argv)
 
-    # `queue` has sub-actions of its own (list/approve/reject/publish). They are
-    # parsed here rather than with nested subparsers so the ids stay positional.
-    if args.command == "queue":
-        if not args.queue_action:
-            parser.error("queue needs an action: list, approve, reject or publish")
+    # Resolve path flags immediately. ffmpeg later runs inside work/ (another
+    # folder), so a relative --file/--bottom would point at the wrong place.
+    for attr in ("file", "bottom", "config"):
+        value = getattr(args, attr, None)
+        if value:
+            setattr(args, attr, str(Path(value).expanduser().resolve()))
+
     cfg = load_config(Path(args.config) if args.config else None)
 
     handlers = {
@@ -522,7 +500,6 @@ def main(argv: list[str] | None = None) -> int:
         "selftest": cmd_selftest,
         "clip": cmd_clip,
         "rerender": cmd_rerender,
-        "queue": cmd_queue,
         "fetch": cmd_fetch,
     }
     return handlers[args.command](cfg, args)

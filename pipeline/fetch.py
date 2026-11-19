@@ -2,15 +2,17 @@
 
 The order of operations is the point of this module:
 
-1. the channel must be in `allowed_sources` **with permission_type and proof** -
-   the same gate `clip` uses, checked before anything is downloaded;
+1. the channel's metadata is optional: `allowed_sources` supplies a credit, a
+   source URL and a facecam box when present, but an unlisted channel is allowed;
 2. the link's metadata is read with `yt-dlp --dump-json` *before* any bytes are
    fetched, and the uploader must match the channel you named. A link to somebody
    else's video is refused here, not after a 2 GB download;
 3. live streams still running and videos over the length cap are refused;
 4. only then is the video downloaded, at 1080p maximum.
 
-Checking metadata first is what makes "I pasted the wrong link" cheap.
+Browser cookies are optional. When `fetch.cookies_from_browser` is set, yt-dlp
+extracts them itself, in memory; this module only ever passes the browser name
+(and an optional profile) and never reads, logs or writes cookie data.
 """
 
 from __future__ import annotations
@@ -29,6 +31,9 @@ from .util import log, warn
 DEFAULT_MAX_HOURS = 4.0
 # 1080p is the ceiling: a Short is 1080x1920, so a bigger source is wasted bytes.
 MAX_HEIGHT = 1080
+# yt-dlp can read a signed-in browser's cookie jar in memory. Only these names
+# are accepted, so a stray config value can never become an unexpected argv.
+BROWSERS = ("firefox", "chrome", "edge", "brave")
 
 
 class FetchError(RuntimeError):
@@ -68,7 +73,76 @@ def _run(args: list[str], timeout: int | None = None) -> subprocess.CompletedPro
     )
 
 
-def _dump_metadata(url: str, timeout: int = 120) -> dict:
+def _browser_name(spec: str) -> str:
+    """The browser part of a 'browser[:profile]' spec, for messages only."""
+    return str(spec or "").split(":", 1)[0].strip() or "the browser"
+
+
+def cookies_setting(cfg, override: str | None = None) -> str:
+    """Validated `--cookies-from-browser` value for this run, or '' for off.
+
+    A CLI override, when given, wins for one run - including an explicit empty
+    value, which switches cookies off. Only the browser name and an optional
+    profile name are ever built here; cookie data stays inside yt-dlp.
+    """
+    raw = override if override is not None else cfg("fetch.cookies_from_browser", "")
+    browser = str(raw or "").strip().lower()
+    if not browser:
+        return ""
+    if browser not in BROWSERS:
+        raise FetchError(
+            f"unknown browser {browser!r} for cookies-from-browser - use one of: "
+            + ", ".join(BROWSERS)
+        )
+    profile = str(cfg("fetch.browser_profile", "") or "").strip()
+    if not profile:
+        return browser
+    # A profile is a name, not a path: yt-dlp joins a/b/c itself. ':' is its
+    # separator and line breaks (or paths) here could only confuse it.
+    if any(ch in profile for ch in ":\\/\r\n"):
+        raise FetchError(
+            "fetch.browser_profile must be a profile name (for example 'Profile 1'), "
+            "not a path and not a ':' list"
+        )
+    return f"{browser}:{profile}"
+
+
+def _cookie_args(cookies_from_browser: str) -> list[str]:
+    """yt-dlp flags for reusing a browser's cookies. Only the browser name is
+    passed - yt-dlp reads the cookie jar itself, so nothing secret is ever
+    logged or stored by this module."""
+    browser = str(cookies_from_browser or "").strip()
+    return ["--cookies-from-browser", browser] if browser else []
+
+
+def _cookie_failure_message(spec: str, p: subprocess.CompletedProcess) -> str | None:
+    """A safe replacement for yt-dlp's own error when cookies were requested.
+
+    yt-dlp's cookie errors can quote cookie-database paths and keyring details,
+    so they are never echoed. Returns None for an unrelated failure, which then
+    uses the normal error path.
+    """
+    text = f"{p.stderr or ''}\n{p.stdout or ''}".lower()
+    browser = _browser_name(spec)
+    other = next((name for name in BROWSERS if name != browser), "chrome")
+    if "sign in to confirm" in text or "not a bot" in text:
+        return (
+            f"YouTube asked for a sign-in while using cookies from {browser}. Make "
+            f"sure you are signed in there, or try another browser (for example "
+            f"{other}) - no cookie data is printed or saved."
+        )
+    if any(marker in text for marker in ("cookie", "decrypt", "dpapi", "keyring")):
+        return (
+            f"could not read cookies from {browser}. Try another browser (for "
+            f"example {other}) with fetch.cookies_from_browser, and sign in to "
+            "YouTube there first. No cookie data is printed or saved."
+        )
+    return None
+
+
+def _dump_metadata(
+    url: str, timeout: int = 120, cookies_from_browser: str = ""
+) -> dict:
     """Read the video's metadata without downloading it."""
     ok, _ = have_ytdlp()
     if not ok:
@@ -78,13 +152,26 @@ def _dump_metadata(url: str, timeout: int = 120) -> dict:
             "(or `winget install yt-dlp`), then rerun."
         )
     try:
-        p = _run(["--dump-json", "--no-playlist", "--no-warnings", url], timeout=timeout)
+        p = _run(
+            [
+                "--dump-json",
+                "--no-playlist",
+                "--no-warnings",
+                *_cookie_args(cookies_from_browser),
+                url,
+            ],
+            timeout=timeout,
+        )
     except subprocess.TimeoutExpired:
         raise FetchError(f"yt-dlp timed out reading {url}") from None
     except (OSError, subprocess.SubprocessError) as exc:
         raise FetchError(f"could not run yt-dlp: {exc}") from None
 
     if p.returncode != 0:
+        if cookies_from_browser:
+            safe = _cookie_failure_message(cookies_from_browser, p)
+            if safe:
+                raise FetchError(safe)
         detail = (p.stderr or p.stdout or "").strip().splitlines()
         tail = detail[-1] if detail else f"exit code {p.returncode}"
         raise FetchError(f"yt-dlp could not read that link: {tail}")
@@ -147,6 +234,67 @@ def check_length(meta: dict, max_hours: float) -> None:
         )
 
 
+def parse_timecode(text: str) -> float:
+    """HH:MM:SS, MM:SS or plain seconds -> seconds. Rejects nonsense loudly."""
+    raw = str(text or "").strip()
+    if not raw:
+        raise FetchError("empty timecode - use HH:MM:SS (for example 00:12:30)")
+    parts = raw.split(":")
+    if len(parts) > 3 or any(not part.strip() for part in parts):
+        raise FetchError(f"{raw!r} is not a timecode - use HH:MM:SS, MM:SS or seconds")
+    try:
+        values = [float(part) for part in parts]
+    except ValueError:
+        raise FetchError(f"{raw!r} is not a timecode - use HH:MM:SS, MM:SS or seconds") from None
+    if any(value < 0 for value in values):
+        raise FetchError(f"{raw!r} is negative - the range must move forward")
+    if len(values) == 1:
+        return values[0]
+    if len(values) == 2:
+        return values[0] * 60.0 + values[1]
+    hours, minutes, seconds = values
+    if minutes >= 60 or seconds >= 60:
+        raise FetchError(f"{raw!r} is not a timecode - minutes and seconds stop at 59")
+    return hours * 3600.0 + minutes * 60.0 + seconds
+
+
+def parse_range(
+    start: str | None, end: str | None, duration: float | None
+) -> tuple[float, float] | None:
+    """Validate --start/--end. Returns None when neither was given."""
+    if (start is None) != (end is None):
+        raise FetchError("pass both --start and --end, or neither - a range needs two ends")
+    if start is None:
+        return None
+    begin = parse_timecode(start)
+    finish = parse_timecode(end)
+    if finish <= begin:
+        raise FetchError(
+            f"--end ({end}) must be after --start ({start}); that range is empty or backwards"
+        )
+    if isinstance(duration, (int, float)) and duration > 0 and finish > float(duration) + 0.5:
+        raise FetchError(
+            f"--end ({end}) is past the end of that video "
+            f"({int(float(duration) // 60)}m {int(float(duration) % 60):02d}s)."
+        )
+    return begin, finish
+
+
+def _hms(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _file_time(seconds: float) -> str:
+    """HHhMMmSS, safe for a Windows file name (colons are not)."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}h{minutes:02d}m{secs:02d}"
+
+
 def check_live(meta: dict) -> None:
     """Refuse a stream that is still running: there is no end to clip."""
     if meta.get("is_live") is True:
@@ -171,31 +319,81 @@ def _format_selector(max_height: int = MAX_HEIGHT) -> str:
     )
 
 
-def _download(url: str, dest_dir: Path, max_height: int = MAX_HEIGHT) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    out_tmpl = str(dest_dir / "%(id)s-%(title).60s.%(ext)s")
+def build_download_args(
+    url: str,
+    out_tmpl: str,
+    max_height: int = MAX_HEIGHT,
+    section: tuple[float, float] | None = None,
+    cookies_from_browser: str = "",
+) -> list[str]:
+    """yt-dlp arguments. A section downloads only that slice of the video.
 
-    # `--no-playlist` matters: a link with &list= would otherwise pull the whole list.
+    `--force-keyframes-at-cuts` is what makes the cut land on a frame boundary
+    instead of the nearest keyframe tens of seconds away.
+    """
     args = [
         "--no-playlist",
         "--no-warnings",
+        # yt-dlp skips a file it already has; a fetch always means download.
+        "--force-overwrites",
         "--newline",
         "-f", _format_selector(max_height),
         "--merge-output-format", "mp4",
         "-o", out_tmpl,
-        url,
     ]
-    log(f"downloading (max {max_height}p) ...")
+    if section:
+        begin, finish = section
+        args += [
+            "--download-sections",
+            f"*{_hms(begin)}-{_hms(finish)}",
+            "--force-keyframes-at-cuts",
+        ]
+    args += _cookie_args(cookies_from_browser)
+    args.append(url)
+    return args
+
+
+def _download(
+    url: str,
+    dest_dir: Path,
+    max_height: int = MAX_HEIGHT,
+    section: tuple[float, float] | None = None,
+    cookies_from_browser: str = "",
+) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    # The range is part of the name so two ranges of one video never collide.
+    suffix = ""
+    if section:
+        suffix = f"-{_file_time(section[0])}-{_file_time(section[1])}"
+    out_tmpl = str(dest_dir / f"%(id)s-%(title).60s{suffix}.%(ext)s")
+
+    # Remember what was already here: this folder is shared by every fetch, so
+    # "the newest .mp4" can be somebody else's download.
+    before = {p.name for p in dest_dir.glob("*.mp4")}
+
+    args = build_download_args(url, out_tmpl, max_height, section, cookies_from_browser)
+    where = "range" if section else "whole video"
+    log(f"downloading {where} (max {max_height}p) ...")
     try:
         p = _run(args)
     except FileNotFoundError:
         raise FetchError("could not run the yt-dlp module - is it installed in this venv?") from None
     if p.returncode != 0:
+        if cookies_from_browser:
+            safe = _cookie_failure_message(cookies_from_browser, p)
+            if safe:
+                raise FetchError(safe)
         tail = [ln for ln in (p.stderr or "").splitlines() if ln.strip()]
         detail = tail[-1] if tail else f"exit code {p.returncode}"
         raise FetchError(f"download failed: {detail}")
 
-    # yt-dlp picks the extension; find the file it just wrote.
+    fresh = sorted(
+        (p for p in dest_dir.glob("*.mp4") if p.name not in before),
+        key=lambda f: f.stat().st_mtime,
+        reverse=True,
+    )
+    if fresh:
+        return fresh[0]
     files = sorted(dest_dir.glob("*.mp4"), key=lambda f: f.stat().st_mtime, reverse=True)
     if not files:
         raise FetchError(f"the download reported success but no .mp4 appeared in {dest_dir}")
@@ -212,10 +410,13 @@ def fetch(
     do_clip: bool = False,
     max_hours: float | None = None,
     max_height: int = MAX_HEIGHT,
+    start: str | None = None,
+    end: str | None = None,
+    cookies_from_browser: str | None = None,
 ) -> dict:
-    """Download one permitted video. Returns a dict describing what was saved."""
+    """Download one video. Returns a dict describing what was saved."""
     from . import clip as clipmod
-    from . import safety, sources
+    from . import sources
 
     channel = str(channel or "").strip()
     url = str(url or "").strip()
@@ -224,16 +425,15 @@ def fetch(
     if not url.lower().startswith(("http://", "https://")):
         raise FetchError(f"'{url}' is not a link - pass the full https:// video URL")
 
-    # 1. the allow-list gate, including permission_type + proof (same as clip/publish)
     allowed = sources.resolve(cfg, channel)
-    if not safety.permission_ok(cfg, channel):
-        raise FetchError(
-            f"allowed_sources[{allowed.name!r}] does not record both permission_type and proof, "
-            "so downloading is refused. Add them to config.json:\n"
-            '  "permission_type": "campaign" | "written" | "public_policy",\n'
-            '  "proof": "https://... (where the permission lives)"'
-        )
-    log(f"channel allowed: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+    log(f"channel: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+
+    # Optional: reuse the logged-in browser's cookies for gated links. Only the
+    # browser name (and profile) is passed to yt-dlp; this process never reads
+    # the cookie jar, and the CLI value wins over config for this run.
+    cookies = cookies_setting(cfg, cookies_from_browser)
+    if cookies:
+        log(f"using browser cookies: {cookies}")
 
     # 2. metadata BEFORE the download, so a wrong link costs nothing.
     # The "no channel_id" warning belongs here, before the lookup: it is advice
@@ -245,7 +445,7 @@ def fetch(
             "display name only. A name can be changed or copied by an impostor - add the UC... id "
             f'to be certain:\n  "{allowed.name}": {{ "channel_id": "UC..." }}'
         )
-    meta = _dump_metadata(url)
+    meta = _dump_metadata(url, cookies_from_browser=cookies)
     if not uploader_matches(channel, meta, expected_id):
         if expected_id:
             raise FetchError(
@@ -265,11 +465,22 @@ def fetch(
     # 3. length and live checks, still before any bytes are fetched
     limit = float(max_hours if max_hours is not None else cfg("fetch.max_hours", DEFAULT_MAX_HOURS))
     check_live(meta)
-    check_length(meta, limit)
+    section = parse_range(start, end, meta.get("duration"))
+    if section:
+        span = section[1] - section[0]
+        # The cap applies to what is being downloaded, not to the whole video.
+        if span > limit * 3600.0:
+            raise FetchError(
+                f"the requested range is {span / 3600.0:.1f} hours; the limit is {limit:g} "
+                "hours. Shorten the range or raise fetch.max_hours in config.json."
+            )
+        log(f"range: {_hms(section[0])}-{_hms(section[1])} ({span:.1f}s of the video)")
+    else:
+        check_length(meta, limit)
 
     # 4. download
     dest_dir = cfg.dir("paths.work", "work") / "downloads"
-    path = _download(url, dest_dir, max_height)
+    path = _download(url, dest_dir, max_height, section, cookies)
     log(f"saved: {path}")
 
     info = {
@@ -279,7 +490,14 @@ def fetch(
         "channel": meta.get("channel") or meta.get("uploader") or channel,
         "uploader": meta.get("uploader") or "",
         "channel_id": meta.get("channel_id") or "",
-        "duration": meta.get("duration"),
+        # With --start/--end this is the saved range, not the whole video.
+        "duration": (
+            round(section[1] - section[0], 3) if section else meta.get("duration")
+        ),
+        "source_duration": meta.get("duration"),
+        "start": round(section[0], 3) if section else None,
+        "end": round(section[1], 3) if section else None,
+        "range_seconds": round(section[1] - section[0], 3) if section else None,
         "width": meta.get("width"),
         "height": meta.get("height"),
         "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -298,13 +516,11 @@ def fetch(
             cfg,
             channel=allowed.name,
             source_url=url,
-            do_upload=False,
         )
         info["clips"] = [r.get("file") for r in results]
-        # A downloaded video is not a channel the user selected by hand, so say
-        # plainly where the clips went rather than leaving it implied.
+        # Say plainly where the clips went.
         if results:
-            log(f"clipped {len(results)} short(s) - they are queued as pending")
+            log(f"clipped {len(results)} short(s) - saved to out/")
         else:
             warn("the download produced no clips")
 

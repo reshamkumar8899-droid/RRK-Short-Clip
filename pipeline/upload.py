@@ -130,6 +130,26 @@ def _explain(exc: Exception) -> str:
     return text[:400]
 
 
+def _close_media(media) -> None:
+    """Release the upload file handle before the queue moves the file."""
+    close = getattr(media, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - closing must never hide the upload result
+            pass
+    handle = getattr(media, "_fd", None)
+    if handle is not None:
+        try:
+            handle.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            media._fd = None
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def upload(path: Path, meta: dict, cfg, privacy: str | None = None) -> str:
     """Upload one video and return its YouTube video id."""
     from googleapiclient.discovery import build
@@ -166,6 +186,11 @@ def upload(path: Path, meta: dict, cfg, privacy: str | None = None) -> str:
                 log(f"  {int(status.progress() * 100)}%")
     except Exception as exc:  # noqa: BLE001 - quota, missing channel, dead token, network
         raise RuntimeError(f"YouTube upload failed: {_explain(exc)}") from None
+    finally:
+        # Keep the file handle out of the way: `queue publish` moves the clip
+        # immediately after this returns, and Windows refuses to move open files.
+        _close_media(media)
+        request = None
     video_id = response["id"]
     log(f"uploaded: https://youtube.com/shorts/{video_id}")
 

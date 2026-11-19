@@ -1,99 +1,140 @@
-{
-  "niche": "mind-blowing facts about money, psychology and the human body",
-  "audience": "curious adults scrolling YouTube Shorts",
-  "tone": "punchy, confident, conversational, no fluff",
-  "voice": "en-US-AndrewMultilingualNeural",
-  "rate": "+8%",
-  "pitch": "+0Hz",
-  "tts_attempts": 6,
-  "words_per_caption": 4,
-  "caption": {
-    "font": "Arial Black",
-    "size": 88,
-    "margin_v": 420,
-    "margin_l": 90,
-    "margin_r": 90,
-    "outline": 8,
-    "shadow": 0,
-    "spacing": 1,
-    "spoken_color": "&H0000EBFF",
-    "pending_color": "&H00FFFFFF"
-  },
-  "video": {
-    "width": 1080,
-    "height": 1920,
-    "fps": 30,
-    "crf": 19,
-    "preset": "medium"
-  },
-  "photo_zoom": true,
-  "music_volume": 0.1,
-  "llm": {
-    "provider": "gemini",
-    "model": "gemini-flash-lite-latest",
-    "fallback_models": [
-      "gemini-3.8-flash",
-      "gemini-3.6-flash"
-    ],
-    "base_url": "",
-    "temperature": 0.9
-  },
-  "upload": {
-    "privacy": "private",
-    "category_id": "27",
-    "made_for_kids": false,
-    "client_secrets": "secrets/client_secret.json",
-    "token": "secrets/token.json"
-  },
-  "split_ratio": 0.45,
-  "facecam_margin": 0.1,
-  "captions": true,
-  "hook": {
-    "enabled": true,
-    "seconds": 2.0,
-    "size": 72,
-    "y": 170,
-    "max_bottom_ratio": 0.35,
-    "max_width_ratio": 0.86,
-    "pad_x": 38,
-    "pad_y": 24,
-    "radius": 26,
-    "outline": 3,
-    "box_color": "&H000000",
-    "box_alpha": "&H50"
-  },
-  "credit": {
-    "size": 34,
-    "margin_v": 320,
-    "outline": 3
-  },
-  "clips_per_video": 3,
-  "require_approval": true,
-  "fetch": {
-    "max_hours": 4,
-    "max_height": 1080
-  },
-  "publish": {
-    "youtube": {
-      "privacy": "private",
-      "daily_limit": 6
-    },
-    "instagram": {
-      "daily_limit": 25
-    }
-  },
-  "moments": {
-    "enabled": true,
-    "chunk_seconds": 600,
-    "overlap_seconds": 15,
-    "window_words": 12000,
-    "max_windows": 12
-  },
-  "allowed_sources": {},
-  "paths": {
-    "out": "out",
-    "work": "work",
-    "assets": "assets",
-    "queue": "queue"
-  }
+﻿{
+    "niche":  "mind-blowing facts about money, psychology and the human body",
+    "audience":  "curious adults scrolling YouTube Shorts",
+    "tone":  "punchy, confident, conversational, no fluff",
+    "voice":  "en-US-AndrewMultilingualNeural",
+    "rate":  "+8%",
+    "pitch":  "+0Hz",
+    "tts_attempts":  6,
+    "words_per_caption":  4,
+    "caption":  {
+                    "font":  "Arial Black",
+                    "font_devanagari":  "Nirmala UI",
+                    "font_arabic":  "Urdu Typesetting",
+                    "size":  88,
+                    "margin_v":  420,
+                    "margin_l":  90,
+                    "margin_r":  90,
+                    "outline":  8,
+                    "shadow":  0,
+                    "spacing":  1,
+                    "spoken_color":  "\u0026H0000EBFF",
+                    "pending_color":  "\u0026H00FFFFFF"
+                },
+    "video":  {
+                  "width":  1080,
+                  "height":  1920,
+                  "fps":  30,
+                  "crf":  19,
+                  "preset":  "medium"
+              },
+    "photo_zoom":  true,
+    "music_volume":  0.1,
+    "sfx":  {
+                "enabled":  false,
+                "volume":  0.5,
+                "max_per_clip":  3
+            },
+    "llm":  {
+                "provider":  "gemini",
+                "model":  "gemini-flash-lite-latest",
+                "fallback_models":  [
+                                        "gemini-3.8-flash",
+                                        "gemini-3.6-flash"
+                                    ],
+                "base_url":  "",
+                "temperature":  0.9
+            },
+    "upload":  {
+                   "privacy":  "private",
+                   "category_id":  "27",
+                   "made_for_kids":  false,
+                   "client_secrets":  "secrets/client_secret.json",
+                   "token":  "secrets/token.json",
+                   "templates":  [
+                                     {"name":  "YouTube Private",  "platform":  "youtube",  "privacy":  "private"},
+                                     {"name":  "YouTube Unlisted",  "platform":  "youtube",  "privacy":  "unlisted"},
+                                     {"name":  "YouTube Public",  "platform":  "youtube",  "privacy":  "public"}
+                                 ]
+               },
+    "split_ratio":  0.45,
+    "layout":  {
+                   "style":  "card",
+                   "split_ratio":  0.35,
+                   "card_height":  0.82,
+                   "card_max_width":  0.75,
+                   "card_radius":  14,
+                   "blur":  30
+               },
+    "facecam_margin":  0.1,
+    "captions":  {
+                     "enabled":  true,
+                     "script":  "roman",
+                     "fill_gaps":  true,
+                     "position":  "seam"
+                 },
+    "transcribe":  {
+                       "language":  "auto",
+                       "initial_prompt":  "Yeh ek Hinglish stream hai jisme Hindi, Urdu aur English mix bolte hain.",
+                       "clip_model":  "small"
+                   },
+    "hook":  {
+                 "enabled":  true,
+                 "seconds":  2.0,
+                 "size":  72,
+                 "y":  170,
+                 "max_bottom_ratio":  0.35,
+                 "max_width_ratio":  0.86,
+                 "pad_x":  38,
+                 "pad_y":  24,
+                 "radius":  26,
+                 "outline":  3,
+                 "box_color":  "\u0026H000000",
+                 "box_alpha":  "\u0026H50"
+             },
+    "credit":  {
+                   "size":  34,
+                   "margin_v":  320,
+                   "outline":  3
+               },
+    "watermark":  {
+                      "enabled":  false,
+                      "text":  "",
+                      "image":  "",
+                      "position":  "top-right",
+                      "opacity":  0.6,
+                      "size":  28
+                  },
+    "clips_per_video":  3,
+    "fetch":  {
+                  "max_hours":  4,
+                  "max_height":  1080,
+                  "cookies_from_browser":  "",
+                  "browser_profile":  ""
+              },
+    "publish":  {
+                    "youtube":  {
+                                    "privacy":  "private",
+                                    "daily_limit":  6
+                                },
+                    "instagram":  {
+                                      "daily_limit":  25
+                                  }
+                },
+    "moments":  {
+                    "enabled":  true,
+                    "require_game":  true,
+                    "chunk_seconds":  600,
+                    "overlap_seconds":  15,
+                    "window_words":  12000,
+                    "max_windows":  12
+                },
+    "allowed_sources":  {
+
+                        },
+    "paths":  {
+                  "out":  "out",
+                  "work":  "work",
+                  "assets":  "assets"
+              }
 }

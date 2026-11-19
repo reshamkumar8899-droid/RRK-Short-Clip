@@ -92,12 +92,54 @@ def make(
     render.assemble_voice(audios, offsets, offset, voice, work)
     log(f"assembled {offset:.1f}s of video + voice")
 
-    subs = captions.build_ass(all_words, work / "subs.ass", cfg)
+    # Watermark and effects are optional and off by default; both fail soft.
+    from . import sfx as sfxmod
+    from . import watermark as watermarkmod
+
+    wm = watermarkmod.settings(cfg)
+    wm_ass = (
+        {"text": wm.text, "size": wm.size, "opacity": wm.opacity, "position": wm.position}
+        if wm.enabled and wm.text
+        else None
+    )
+    wm_image = None
+    wm_placement = None
+    if wm.enabled and wm.image:
+        wm_placement = watermarkmod.spot_for(
+            cfg,
+            int(cfg("video.width", 1080)),
+            int(cfg("video.height", 1920)),
+            seam=None,
+            hook_on=False,
+            caption_on=True,
+            credit_on=False,
+        )
+        wm_image = wm.image
+    effects = sfxmod.choose(
+        cfg,
+        sfxmod.files(cfg) if sfxmod.enabled(cfg) else [],
+        [(when, 1.0) for when in offsets[1:]],
+        hook=False,
+    )
+
+    subs = captions.build_ass(all_words, work / "subs.ass", cfg, watermark=wm_ass)
     music = render.pick_music(cfg)
     log(f"music: {music.name if music else 'none'}")
 
     final = out_dir / f"{slug}.mp4"
-    render.mux(video, voice, music, subs, final, work, cfg, offset)
+    render.mux(
+        video,
+        voice,
+        music,
+        subs,
+        final,
+        work,
+        cfg,
+        offset,
+        watermark_image=wm_image,
+        watermark_placement=wm_placement,
+        sfx_effects=effects,
+    )
     log(f"rendered: {final}")
 
     meta = {

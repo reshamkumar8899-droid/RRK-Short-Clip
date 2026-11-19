@@ -202,25 +202,57 @@ def mux(
     workdir: Path,
     cfg,
     total: float,
+    watermark_image: Path | None = None,
+    watermark_placement=None,
+    sfx_effects: list[dict] | None = None,
 ) -> None:
-    """Burn captions, mix voice + ducked music, encode the final mp4."""
+    """Burn captions, mix voice + music + effects, encode the final mp4."""
+    from . import sfx as sfxmod
+    from . import watermark as watermarkmod
+
     volume = float(cfg("music_volume", 0.10))
     fade_out_start = max(0.0, total - 1.2)
-
-    video_chain = f"[0:v]ass={subs.name}[v]" if subs else "[0:v]null[v]"
-    audio_chain = "[1:a]aresample=48000[vo]"
-    if music:
-        audio_chain += (
-            f";[2:a]aresample=48000,volume={volume},afade=t=in:st=0:d=1.5[mu]"
-            f";[vo][mu]amix=inputs=2:duration=first:normalize=0,"
-            f"alimiter=limit=0.95,afade=t=out:st={fade_out_start:.2f}:d=1.2[a]"
-        )
-    else:
-        audio_chain += ";[vo]anull[a]"
 
     args = ["-i", video.name, "-i", voice.name]
     if music:
         args += ["-stream_loop", "-1", "-i", str(music)]
+    next_input = 3 if music else 2
+
+    # Image watermark first, then captions on top of it (same order as a clip).
+    video_parts: list[str] = []
+    video_label = "[0:v]"
+    if watermark_image is not None and watermark_placement is not None:
+        wm_inputs, wm_chain = watermarkmod.overlay_filter(
+            cfg, watermark_image, watermark_placement, base_label=video_label, input_index=next_input
+        )
+        args += wm_inputs
+        next_input += 1
+        video_parts.append(wm_chain)
+        video_label = "[vwm]"
+    if subs:
+        video_parts.append(f"{video_label}ass={subs.name}[v]")
+    else:
+        video_parts.append(f"{video_label}null[v]")
+    video_chain = ";".join(video_parts)
+
+    effects = sfx_effects or []
+    audio_parts = ["[1:a]aresample=48000[vo]"]
+    voice_label = "[vo]"
+    if effects:
+        sfx_inputs, sfx_chain = sfxmod.mix_graph(cfg, effects, "[vo]", next_input)
+        args += sfx_inputs
+        audio_parts.append(sfx_chain)
+        voice_label = "[aout]"
+    if music:
+        audio_parts.append(f"[2:a]aresample=48000,volume={volume},afade=t=in:st=0:d=1.5[mu]")
+        audio_parts.append(
+            f"{voice_label}[mu]amix=inputs=2:duration=first:normalize=0,"
+            f"alimiter=limit=0.95,afade=t=out:st={fade_out_start:.2f}:d=1.2[a]"
+        )
+    else:
+        audio_parts.append(f"{voice_label}anull[a]")
+    audio_chain = ";".join(audio_parts)
+
     args += [
         "-filter_complex",
         f"{video_chain};{audio_chain}",

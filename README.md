@@ -27,13 +27,13 @@ chain, which is the fastest way to see whether Gemini is just busy right now:
 .\.venv\Scripts\python.exe run.py doctor --live
 ```
 
-`run.py selftest` runs 57 checks (no keys, no network, no ffmpeg, nothing uploaded, yt-dlp mocked)
-covering the fallback chain, the cooldown, caption timing and style, the b-roll picker, the YouTube
-request body and the clipping logic (allow-list, 20-60s window, sentence snapping, hook grounding,
-hook/credit placement, split geometry, facecam scoring, moment validation/scoring, the transcript
-cache, rerendering, the approval queue with a mocked publisher, and the fetch gate). One of them
-really transcribes the bundled test wav with faster-whisper; it is skipped when the package or model
-is not installed. Run it after you change anything in `pipeline/`.
+`run.py selftest` runs offline checks (no keys, no network, no ffmpeg, nothing uploaded,
+yt-dlp mocked) covering the fallback chain, cooldown, caption timing/style, the b-roll picker,
+the YouTube request body, clipping logic (20-60s window, sentence snapping, hook grounding,
+hook/credit placement, split geometry, facecam scoring, moment validation/scoring, transcript
+cache), rerendering, publishing with a mocked publisher, and the fetch path. One check really
+transcribes the bundled test wav with faster-whisper; it is skipped when the package or model is
+not installed. Run it after you change anything in `pipeline/`.
 
 Then:
 
@@ -73,7 +73,7 @@ cuts them, reframes to 1080x1920 and writes the same `.json` sidecar.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--file` | required | source video (local file) |
-| `--channel` | required | streamer name; must be listed in `allowed_sources` |
+| `--channel` | - | streamer name used for the credit and optional metadata |
 | `--count` | `clips_per_video` | how many clips |
 | `--min-len` / `--max-len` | 20 / 60 | clip length window in seconds; every clip is forced into it |
 | `--layout` | `auto` | `auto` = `split` when a facecam box is known, else `crop`; `pad` keeps the whole frame over a blurred copy |
@@ -81,7 +81,7 @@ cuts them, reframes to 1080x1920 and writes the same `.json` sidecar.
 | `--split-ratio` | `split_ratio` | creator pane share of the frame; 0.45 = 45% top, 55% bottom |
 | `--bottom` | - | loop this video, muted, as the bottom pane (talking-only mode) |
 | `--captions` | `auto` | `auto` uses faster-whisper when installed, `off` skips transcription |
-| `--upload`, `--privacy`, `--keep-work` | | same as `make` |
+| `--keep-work` | | keep intermediate files in `work/` |
 
 ### Split layout and facecam detection
 
@@ -128,11 +128,10 @@ With `--bottom <file>` the source fills the top pane and a no-copyright gameplay
 pinned to the clip window, so a looped input cannot overshoot it. `--bottom` needs `split` (or
 `auto`); `crop` and `pad` reject it.
 
-### Only allowed sources
+### Optional channel metadata
 
-`allowed_sources` in `config.json` is an allow-list, and it starts **empty** - so the first
-`clip` run refuses everything. That is deliberate: only clip a channel that gave you permission
-or runs an official clipping campaign.
+`allowed_sources` is no longer a gate. Any channel can be clipped; the map is only a convenience
+for a credit line, a source URL and a facecam box:
 
 ```json
 "allowed_sources": {
@@ -140,8 +139,7 @@ or runs an official clipping campaign.
     "facecam": "40:40:400:400",
     "credit": "@your-channel",
     "url": "https://youtube.com/@your-channel",
-    "campaign": "Whop Content Rewards",
-    "notes": "20-60s only, credit in the description, never repost a full VOD"
+    "notes": "20-60s only, credit in the description"
   }
 }
 ```
@@ -151,16 +149,9 @@ or runs an official clipping campaign.
 - `credit` defaults to `@<channel>`.
 - `url` is the source link written into the description. Leave it out and the description just
   says `Clip from @<channel>` - it is never invented.
-- `campaign` and `notes` are printed at the start of every run, so the rules are in front of you
-  while you cut.
+- An unknown channel is accepted and gets a default `@<channel>` credit.
 
-An unknown channel is refused by name, listing what is allowed:
-
-```
-! refusing to clip 'somebody-else': not in allowed_sources. Allowed: your-channel.
-Add it to config.json only if that streamer gave you permission or runs an official clipping
-campaign, and record their rules in its "notes".
-```
+You are responsible for having the rights to the footage you clip. There is no permission check.
 
 Every clip is also forced into the 20-60s window. A source shorter than `--min-len` is refused
 outright rather than producing a too-short clip.
@@ -311,16 +302,15 @@ transcribe audio. The hook, credit, description, tags and title are copied from 
 sidecar, and captions are rebuilt from the **cached** transcript. If that cache is missing it warns
 and renders without captions rather than re-transcribing.
 
-Three safety rules:
+Three rules:
 
 - **The original is never overwritten.** You get `...-v2.mp4` (then `-v3`, ...) plus its own
   sidecar, which records `rerendered_from`, `rerendered_at`, `metadata_reused` and a `changes`
   block showing the old and new value of every field that differs.
-- **The allow-list is re-checked.** A channel that was removed from `allowed_sources` cannot be
-  rerendered, exactly like it cannot be clipped.
 - **Old sidecars are refused, not guessed.** A clip is only rerenderable when its sidecar carries
   `source`, `start`, `duration`, `channel`, `layout`, `facecam`, `split_ratio`, `hook` and
   `credit`. Anything older says which fields are missing and tells you to run `clip` again.
+- **The new version is written next to the original in `out/`.** Nothing is queued.
 
 An ambiguous or unknown id lists the candidates instead of picking one for you:
 
@@ -366,11 +356,9 @@ videos may start private. That is normal - flip them public in YouTube Studio or
 | `run.py selftest` | offline regression checks: fallback chain, cooldown, caption timing and style, hook/credit placement, b-roll picker, upload body, clip maths, moment validation, the transcript cache and rerendering |
 | `run.py clip --file x.mp4` | cuts vertical shorts out of a long video (see "Clipping mode") |
 | `run.py rerender <clip_id>` | rebuilds one clip with a new layout or split ratio (no LLM, no new moment search) |
-| `run.py queue list` | shows every queued clip and its status (pending / approved / rejected / uploaded / superseded) |
-| `run.py queue approve <id>` | approves a pending clip, after the allow-list + permission + credit checks |
-| `run.py queue reject <id> --reason "..."` | rejects a clip; it stays on disk with the reason |
-| `run.py queue publish <id> --dry-run` | publishes one approved clip (dry run by default is your call - no flag means real) |
-| `run.py fetch --channel <name> --url <link>` | downloads one video from an allowed channel (1080p max), optionally `--clip` |
+| `run.py upload --file out/x.mp4 --template "YouTube Private"` | uploads an existing clip in one step using a named template from `upload.templates` |
+| `run.py upload --file out/x.mp4 --dry-run` | shows what would be uploaded without sending anything |
+| `run.py fetch --channel <name> --url <link>` | downloads one video (1080p max), optionally `--clip`; `--start 00:10:00 --end 00:12:30` saves only that range (the length cap then applies to the range) |
 | `run.py ideas -n 10` | prints topic ideas (skips topics already used) |
 | `run.py make --topic "..."` | renders one video |
 | `run.py batch -n 3` | ideas -> videos, one after another |
@@ -399,24 +387,23 @@ The knobs worth touching:
 | `llm.model` | Gemini model id. Google retires models; if you get an HTTP 404 the error tells you to update this (currently `gemini-3.8-flash`) |
 | `llm.fallback_models` | tried in order when the primary answers 429/503/404 (default `gemini-3.6-flash`, then `gemini-flash-lite-latest`) |
 | `upload.privacy` | default privacy for new uploads |
+| `upload.templates` | named one-click presets: `name`, `platform`, `privacy`, optional `title_prefix`/`title_suffix`, `description_prefix`/`description_suffix`, `tags` |
 | `split_ratio` | share of the frame given to the creator pane in `--layout split` (0.45 = 45% top); `--split-ratio` overrides it per run |
 | `facecam_margin` | how much the facecam box is grown so heads are not cut (0.10 = 10% of its size) |
-| `captions` | `true` burns captions into clips; `--captions off` still overrides it (the credit is always burned) |
+| `captions` | `enabled`, `script` (`roman`/`original`), `fill_gaps`, `position` (`seam`/`bottom`); `--captions off` still overrides it (the credit is always burned) |
 | `hook.*` | `enabled`, `seconds` (2.0), `size`, `y` (170), `max_bottom_ratio` (0.35), box colour/alpha and radius |
 | `credit.*` | `size`, `outline` and `margin_v` (320px above the bottom) for the on-screen credit |
 | `clips_per_video` | default `--count` for `run.py clip` (how many moments survive the ranking) |
-| `require_approval` | `true` (default) queues new clips as pending; `false` auto-approves them |
-| `publish.youtube.privacy` | default privacy for `queue publish` (`private`) |
+| `publish.youtube.privacy` | default privacy for YouTube uploads (`private`) |
 | `publish.youtube.daily_limit` | uploads per UTC day before the quota guard refuses (`6`) |
-| `paths.queue` | where the approval queue lives (`queue`) |
-| `fetch.max_hours` | refuse a download longer than this (`4`) |
-| `allowed_sources[<channel>].permission_type` | `campaign` / `written` / `public_policy` - why clipping is allowed |
-| `allowed_sources[<channel>].proof` | where that permission is recorded (URL or note) |
+| `fetch.max_hours` | refuse a download longer than this (`4`); with `--start/--end` it applies to the saved range |
+| `watermark.*` | `enabled`, `text` or `image` (a PNG in `assets/watermark`), `position` (six corners + centre), `opacity`, `size`. Drawn under the hook, captions and credit, always inside the frame |
+| `sfx.*` | `enabled`, `volume` (capped at 0.6 so it never competes with the voice), `max_per_clip`. Files live in `assets/sfx` (royalty-free only); an empty folder is a silent no-op |
 | `allowed_sources[<channel>].channel_id` | optional `UC...` id; when set, `fetch` matches it exactly instead of the name |
 | `moments.enabled` | `false` skips the transcript + LLM pass and uses the loudness picker only |
 | `moments.chunk_seconds` / `moments.overlap_seconds` | transcription chunk size (600s) and overlap (15s) - lower the chunk on a low-RAM machine |
 | `moments.window_words` / `moments.max_windows` | transcript words per LLM request (12000) and how many requests a long VOD may spend (12) |
-| `allowed_sources` | who you may clip, their facecam box, credit, source url and campaign rules (see "Clipping mode") |
+| `allowed_sources` | optional channel metadata: facecam box, credit, source url and notes (see "Clipping mode") |
 
 ## How it fits together
 
@@ -481,104 +468,71 @@ file can be referenced by bare name, which means the output path has to be absol
 the 2026-11 fix). If a clip run dies halfway, its `work/<run>/` folder is kept on purpose so you
 can look at the command that failed; `--keep-work` keeps it on success too.
 
-## Approval queue and publishing
+## Uploading
 
-Nothing is uploaded just because it was rendered. Every clip from `clip` and `rerender` lands in
-`queue/pending/` with its sidecar, and only these move it:
-
-```text
-pending -> approved   run.py queue approve <id>
-pending -> rejected   run.py queue reject <id> --reason "off-brand"
-approved -> uploaded  run.py queue publish <id>
-```
+Clips stay in `out/`. There is no approval queue: uploading is an explicit action.
 
 ```powershell
-run.py queue list                       # id, status, length, channel, hook
-run.py queue approve 20261119-010108-demo-6min-clip1
-run.py queue publish 20261119-010108-demo-6min-clip1 --dry-run
+run.py upload --file out/20261119-010108-demo-6min-clip1.mp4 --template "YouTube Private"
+run.py upload --file out/20261119-010108-demo-6min-clip1.mp4 --dry-run
 ```
 
-The status lives in the sidecar (`queue.status`), not in a separate database, so one file per clip
-means there is no second place that can disagree. Ids resolve like `rerender` ids: the full stem or
-a unique prefix, and an ambiguous prefix lists every match with its status instead of guessing.
+Templates are named presets in `config.json`; add as many as you want:
 
-`require_approval` in `config.json` defaults to `true`. Setting it to `false` queues clips straight
-as `approved` so `queue publish` can run unattended - the publish-time safety checks still apply,
-so this skips the human step, not the guard rails.
+```json
+"upload": {
+  "privacy": "private",
+  "templates": [
+    {"name": "YouTube Private",  "platform": "youtube", "privacy": "private"},
+    {"name": "YouTube Unlisted", "platform": "youtube", "privacy": "unlisted"},
+    {"name": "YouTube Public",   "platform": "youtube", "privacy": "public"}
+  ]
+}
+```
 
-**One version at a time.** Rerendering a clip queues the new version as pending and marks the one
-it replaces `superseded`. A superseded clip cannot be approved, so two versions of the same clip
-can never both go out.
+Optional template fields: `title_prefix`, `title_suffix`, `description_prefix`,
+`description_suffix`, and `tags` (added to the clip's tags). The menu's **[4] Upload a clip**
+lists the templates, then the clips in `out/`, and uploads the chosen pair.
 
 ### Publishing
 
 `publishers/base.py` defines the interface: `publish(clip, dry_run=False)` returning a
-`PublishResult(platform, video_id, url, privacy)`. Adding a platform is one subclass plus one line
-in `get_publisher` - the queue, the CLI and the safety checks never learn which platform it is.
+`PublishResult(platform, video_id, url, privacy)`. Adding a platform is one subclass plus one
+line in `get_publisher`.
 
 | Platform | State |
 |---|---|
 | `youtube` | working. Wraps the existing upload, default privacy `private`, daily quota guard |
-| `instagram` | stub that refuses with what Reels actually needs (see below) |
+| `instagram` | stub that refuses with what Reels actually needs |
 
-A `--dry-run` runs every check - allow-list, permission, credit, title length, quota - and reports
-what *would* happen without contacting the platform. The quota is checked even on a dry run,
-because a green dry run that the real call would fail is worse than no dry run.
+A `--dry-run` checks the quota and the placeholder/silent-voice guards, and reports what
+*would* happen without contacting the platform.
 
 **Quota guard.** YouTube charges 1600 of the 10,000 free daily API units per upload, so about six
 uploads a day is the real ceiling. `publish.youtube.daily_limit` defaults to `6`; when it is
-reached `queue publish` refuses with an explanation instead of failing inside the API. Counts are
-kept in `state.json`, per platform, per UTC day.
+reached, the upload is refused with an explanation. Counts are kept in `state.json`, per platform,
+per UTC day.
 
-### Safety at publish time
-
-Approving and publishing both re-check everything, because `config.json` can change in between:
-
-1. **The channel is still in `allowed_sources`.** Removing an entry stops everything already queued
-   for it.
-2. **The entry records `permission_type` and `proof`.** `permission_type` must be one of `campaign`,
-   `written` or `public_policy`, and `proof` is where that permission lives (a campaign page, a
-   written reply, a public policy URL). This is the difference between "I was allowed to" and "I
-   assumed I was allowed to". `queue approve --permission-type ... --proof ...` records them when
-   the config has not been updated yet.
-3. **The description carries the credit line and the source link**, and the **title is 100
-   characters or fewer**. A credit burned into the frame but missing from the description is the
-   shape most campaigns reject, so both are checked.
-
-An allow-list entry now looks like:
-
-```json
-"allowed_sources": {
-  "your-channel": {
-    "facecam": "40:40:400:400",
-    "credit": "@your-channel",
-    "url": "https://youtube.com/@your-channel",
-    "campaign": "Whop Content Rewards",
-    "permission_type": "campaign",
-    "proof": "https://whop.com/creator-rewards/your-channel",
-    "notes": "20-60s only, credit in the description, never repost a full VOD"
-  }
-}
-```
+There is no permission or allow-list check at upload time: `publisher.publish` only refuses
+offline-template scripts, silent voice tracks (`--force-upload` overrides these in `make`), and
+quota exhaustion.
 
 ## Fetching from a link
 
 `run.py clip` takes a local file. `run.py fetch` takes a **link**, downloads it with yt-dlp, and
-optionally clips it - but only from a channel you are already allowed to clip.
+optionally clips it.
 
 ```powershell
 # download only, at 1080p max, metadata saved beside the file
 run.py fetch --channel your-channel --url "https://www.youtube.com/watch?v=..."
 
-# download and immediately cut clips into the approval queue
+# download and immediately cut clips into out/
 run.py fetch --channel your-channel --url "https://..." --clip
 ```
 
-**The order of checks is the point.** Nothing is downloaded until all of these pass:
+**The order of checks is the point.** Nothing is downloaded until these pass:
 
-1. **The channel is in `allowed_sources` with `permission_type` and `proof`** - the same gate as
-   `clip` and `queue publish`.
-2. **The link's metadata is read first** (`yt-dlp --dump-json`, no video bytes), and the uploader
+1. **The link's metadata is read first** (`yt-dlp --dump-json`, no video bytes), and the uploader
    must match `--channel`. A link to somebody else's video is refused here rather than after a
    2 GB download. Matching is loose on punctuation and case, so `@Your.Channel` and `your_channel`
    are one channel - but a genuinely different uploader is always refused, and the message shows
@@ -611,12 +565,8 @@ pipeline, so the sidecar gets `source_url` and the description ends with:
 Clip from @your-channel - https://www.youtube.com/watch?v=...
 ```
 
-That exact URL is what the publish check looks for, so a downloaded clip is publishable without
-editing anything by hand.
-
-> **On downloading other people's streams:** this is deliberately gated to channels with recorded
-> permission. Fetching a random link is how clipping channels get struck - and an official
-> clipping campaign usually requires you to use their own download link anyway.
+> **On downloading other people's streams:** there is no permission gate now. You are responsible
+> for having the rights to the footage you download and clip.
 
 ## Later: Instagram / TikTok
 
