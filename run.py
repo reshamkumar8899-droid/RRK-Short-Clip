@@ -331,6 +331,7 @@ def cmd_clip(cfg, args) -> int:
             forced_hook=args.hook,
             style=args.style,
             require_game=False if args.no_game_check else None,
+            lut=args.lut,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
@@ -359,6 +360,8 @@ def cmd_rerender(cfg, args) -> int:
             split_ratio=args.split_ratio,
             no_hook=args.no_hook,
             captions_on=args.captions_on,
+            style=args.style,
+            lut=args.lut,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
@@ -370,6 +373,25 @@ def cmd_rerender(cfg, args) -> int:
             ensure_ascii=False,
         )
     )
+    return 0
+
+
+def cmd_trim(cfg, args) -> int:
+    from pipeline import trim as trimmod
+
+    try:
+        out = trimmod.trim_clip(Path(args.file), args.start, args.end)
+    except (trimmod.TrimError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        warn(str(exc))
+        return 1
+    sidecar = out.with_suffix(".json")
+    duration = None
+    if sidecar.exists():
+        try:
+            duration = json.loads(sidecar.read_text(encoding="utf-8-sig")).get("duration")
+        except ValueError:
+            duration = None
+    print(json.dumps({"file": str(out), "duration": duration}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -386,6 +408,7 @@ def cmd_fetch(cfg, args) -> int:
             start=args.start,
             end=args.end,
             cookies_from_browser=args.cookies_from_browser,
+            download_chat=False if args.no_live_chat else None,
         )
     except (fetchmod.FetchError, FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
@@ -448,10 +471,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bottom", default="", help="loop this video (muted) as the game pane")
     p.add_argument("--captions", choices=["auto", "off"], default="auto", help="auto = use faster-whisper if installed")
     p.add_argument("--hook", default="", help="force this hook text on every clip in this run")
-    p.add_argument("--style", choices=["card", "plain"], default=None,
-                   help="layout style (default: layout.style in config.json, card)")
+    p.add_argument("--style", choices=["card", "reel", "plain"], default=None,
+                   help="visual template: card (facecam card), reel (full-screen game), or plain")
     p.add_argument("--no-game-check", action="store_true",
                    help="skip the game-footage check for this run (same as moments.require_game=false)")
+    p.add_argument("--lut", default="", help=".cube LUT path, or a name under assets/openshot/luts")
     p.add_argument("--keep-work", action="store_true")
 
     p = sub.add_parser("rerender", help="rebuild one clip with new framing (no LLM, no new moment search)")
@@ -464,10 +488,19 @@ def main(argv: list[str] | None = None) -> int:
                    help="burn the credit but not the karaoke captions")
     p.add_argument("--captions", dest="captions_on", action="store_true", default=None,
                    help="force karaoke captions on")
+    p.add_argument("--style", choices=["card", "reel", "plain"], default=None,
+                   help="change the visual template (reel = full-screen game)")
+    p.add_argument("--lut", default=None, help="change or add a .cube LUT (name or path)")
+
+    p = sub.add_parser("trim", help="trim a finished clip into a new file")
+    p.add_argument("--file", required=True, help="clip in out/ (or any rendered mp4)")
+    p.add_argument("--start", default="0", help="start time (HH:MM:SS, MM:SS or seconds; default 0)")
+    p.add_argument("--end", default="", help="end time (default: end of the clip)")
 
     p = sub.add_parser("fetch", help="download one video, then optionally clip it")
-    p.add_argument("--channel", required=True, help="streamer name; the link must belong to it")
-    p.add_argument("--url", required=True, help="the video link; must belong to --channel")
+    p.add_argument("--channel", default="",
+                   help="optional; verifies the uploader. Omit it to take the channel from the video")
+    p.add_argument("--url", required=True, help="the video link")
     p.add_argument("--clip", action="store_true", help="run the clip pipeline on the download; results go to out/")
     p.add_argument("--max-hours", type=float, default=None,
                    help="refuse anything longer than this (default: fetch.max_hours, 4)")
@@ -478,6 +511,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cookies-from-browser", default=None, metavar="NAME",
                    help="use a signed-in browser's cookies for this run "
                         "(firefox, chrome, edge or brave); overrides fetch.cookies_from_browser")
+    p.add_argument("--no-live-chat", action="store_true",
+                   help="don't download the chat replay of a finished live stream")
 
     args = parser.parse_args(argv)
 
@@ -500,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         "selftest": cmd_selftest,
         "clip": cmd_clip,
         "rerender": cmd_rerender,
+        "trim": cmd_trim,
         "fetch": cmd_fetch,
     }
     return handlers[args.command](cfg, args)

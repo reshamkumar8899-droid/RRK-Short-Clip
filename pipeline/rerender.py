@@ -124,7 +124,7 @@ def versioned_path(video: Path, cfg=None) -> Path:
 def _changes(before: dict, after: dict) -> dict:
     """Only the fields that actually differ, so the sidecar says what was redone."""
     out = {}
-    for key in ("layout", "facecam", "split_ratio", "hook", "captions"):
+    for key in ("layout", "style", "lut", "facecam", "split_ratio", "hook", "captions"):
         if before.get(key) != after.get(key):
             out[key] = {"from": before.get(key), "to": after.get(key)}
     return out
@@ -137,6 +137,8 @@ def rerender(
     split_ratio: float | None = None,
     no_hook: bool = False,
     captions_on: bool | None = None,
+    style: str | None = None,
+    lut: str | None = None,
 ) -> dict:
     """Rebuild one clip with new framing. Returns the new sidecar dict."""
     from . import clip as clipmod
@@ -173,6 +175,23 @@ def rerender(
 
     # ---- layout: started from the sidecar, then the flags override it
     layout = str(meta["layout"])
+    style_mode = str(meta.get("style") or "plain").strip().lower()
+    if style_mode not in clipmod.STYLES:
+        warn(f"unknown layout style {style_mode!r} in the sidecar - using plain")
+        style_mode = "plain"
+    if style is not None:
+        style_mode = clipmod.style_settings(cfg, style)
+    if style_mode == "reel":
+        layout = "crop"
+    lut_value = lut if lut is not None else str(meta.get("lut") or "")
+    lut_path = None
+    if lut_value:
+        try:
+            lut_path = clipmod.resolve_lut(cfg, lut_value)
+        except FileNotFoundError:
+            if lut is not None:
+                raise
+            warn("the recorded LUT is missing; rerendering without it")
     box_text = str(meta["facecam"] or "")
     if facecam is not None:
         box_text = str(facecam).strip()
@@ -195,7 +214,7 @@ def rerender(
             f"{sidecar.name} says layout=split but records no facecam box. "
             "Pass --facecam x:y:w:h, or rerender with a layout that needs no box."
         )
-    if layout != "split" and box is not None and facecam is not None:
+    if layout != "split" and box is not None and facecam is not None and style_mode != "reel":
         # A box only means something for a split, so honour the flag by switching.
         log(f"layout: {layout} -> split (a facecam box was given)")
         layout = "split"
@@ -230,10 +249,7 @@ def rerender(
     w = int(cfg("video.width", 1080))
     h = int(cfg("video.height", 1920))
     fps = int(cfg("video.fps", 30))
-    style = str(meta.get("style") or "plain").strip().lower()
-    if style not in clipmod.STYLES:
-        warn(f"unknown layout style {style!r} in the sidecar - using plain")
-        style = "plain"
+    style = style_mode
     card = (
         clipmod.card_settings(cfg, w, h, ratio)
         if style == "card" and layout == "split"
@@ -307,6 +323,7 @@ def rerender(
         watermark_placement=wm_placement,
         sfx_effects=effects,
         cfg=cfg,
+        lut=lut_path,
     )
 
     after = {
@@ -316,6 +333,7 @@ def rerender(
         "hook": hook,
         "captions": do_captions,
         "style": style,
+        "lut": str(lut_path) if lut_path else "",
     }
     new_meta = dict(meta)
     new_meta.update(after)

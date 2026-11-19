@@ -635,12 +635,13 @@ def check_split_geometry():
 def check_card_layout():
     assert clip.style_settings(_Cfg({})) == "card"
     assert clip.style_settings(_Cfg({"layout": {"style": "plain"}})) == "plain"
+    assert clip.style_settings(_Cfg({"layout": {"style": "reel"}})) == "reel"
     assert clip.style_settings(_Cfg({"layout": {"style": "card"}}), "plain") == "plain"
     try:
         clip.style_settings(_Cfg({"layout": {"style": "fancy"}}))
         raise AssertionError("expected an unknown style to be refused")
     except ValueError as exc:
-        assert "card" in str(exc) and "plain" in str(exc), exc
+        assert "card" in str(exc) and "reel" in str(exc) and "plain" in str(exc), exc
 
     opts = clip.card_settings(_Cfg({}), 1080, 1920, 0.35)
     assert opts["cam_h"] == 672 and opts["main_h"] == 1248, opts
@@ -756,13 +757,21 @@ def check_style_flag():
                         "--file", str(source), "--channel", "stream-test",
                     ]
                 )
+                reel = runmod.main(
+                    [
+                        "--config", str(cfg_path), "clip",
+                        "--file", str(source), "--channel", "stream-test",
+                        "--style", "reel",
+                    ]
+                )
     finally:
         clip.clip_video = saved
 
-    assert plain == 0 and defaulted == 0, (plain, defaulted)
+    assert plain == 0 and defaulted == 0 and reel == 0, (plain, defaulted, reel)
     assert captured[0]["style"] == "plain", captured[0]
     assert captured[1]["style"] is None, captured[1]
-    return "clip --style card|plain is passed through; omitted means use config"
+    assert captured[2]["style"] == "reel", captured[2]
+    return "clip --style card|reel|plain is passed through; omitted means use config"
 
 
 def check_facecam_scoring():
@@ -1271,6 +1280,77 @@ def check_moment_fallback():
         assert moment["llm"] is None and moment["reason"], moment
         assert moment["start"] >= 0.0 and moment["end"] <= duration + 0.05, moment
     return "LLM errors/garbage/no-LLM -> []; loudness picker still yields 3 legal moments"
+
+
+def check_livechat_parse():
+    import shutil
+
+    from . import livechat
+
+    def action(offset: float, renderer: str, weight_text: str = "") -> dict:
+        item = {renderer: {}}
+        return {
+            "replayChatItemAction": {
+                "videoOffsetTimeMsec": str(int(offset * 1000)),
+                "actions": [{"addChatItemAction": {"item": item}}],
+            }
+        }
+
+    data = [
+        action(10, "liveChatTextMessageRenderer"),
+        action(100, "liveChatTextMessageRenderer"),
+        action(100.5, "liveChatPaidMessageRenderer"),
+        action(101, "liveChatMembershipItemRenderer"),
+        action(102, "liveChatTextMessageRenderer"),
+        action(103, "liveChatTextMessageRenderer"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "vod.mp4"
+        source.write_bytes(b"x")
+        (Path(tmp) / "vod.live_chat.json").write_text(
+            json.dumps(data), encoding="utf-8"
+        )
+        scores = livechat.spikes(source, 200.0, _Cfg({}))
+        assert scores, "expected chat spikes"
+        assert all(0.0 <= score <= 1.0 for _, score in scores), scores
+        peak_time, peak = max(scores, key=lambda item: item[1])
+        assert peak == 1.0 and abs(peak_time - 100.0) <= 15.0, (peak_time, peak)
+
+        # A section download shifts chat offsets back to its own timebase.
+        (Path(tmp) / "vod.chat_offset.json").write_text(
+            json.dumps({"offset": 95.0}), encoding="utf-8"
+        )
+        shifted = livechat.spikes(source, 200.0, _Cfg({}))
+        shifted_peak, _ = max(shifted, key=lambda item: item[1])
+        assert abs(shifted_peak - 5.0) <= 15.0, shifted_peak
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "chat replay offsets and paid/membership weights become 0..1 spikes"
+
+
+def check_chat_moments():
+    spikes = [(50.0, 0.2), (100.0, 1.0)]
+    series = [(float(t), -30.0) for t in range(0, 201)]
+    moments = clip.chat_moments(
+        spikes, series, 200.0, 1, 20.0, 60.0, transcript=None
+    )
+    assert moments, "expected a chat-centred moment"
+    moment = moments[0]
+    assert moment["start"] == 85.0 and moment["end"] == 115.0, moment
+    assert moment["chat"] == 1.0 and moment["llm"] == 0.55, moment
+    return "the strongest chat peak becomes a 30s candidate window"
+
+
+def check_fetch_chat_args():
+    from . import fetch
+
+    args = fetch.build_chat_args(
+        "https://youtu.be/abc", "C:/tmp/base.%(ext)s", "chrome"
+    )
+    assert "--skip-download" in args and "--write-subs" in args, args
+    assert args[args.index("--sub-langs") + 1] == "live_chat", args
+    assert args[args.index("--cookies-from-browser") + 1] == "chrome", args
+    assert args[-1] == "https://youtu.be/abc", args
+    return "fetch asks yt-dlp for the live_chat subtitle replay only"
 
 
 def check_moment_chat_stub():
@@ -1914,6 +1994,153 @@ def check_render_absolute_inputs():
     return "render_clip hands ffmpeg absolute input paths even for relative sources"
 
 
+def check_lut_grading():
+    import shutil
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        luts = root / "assets" / "openshot" / "luts" / "cinematic"
+        luts.mkdir(parents=True)
+        lut = luts / "bold.cube"
+        lut.write_text("LUT_3D_SIZE 2\n", encoding="utf-8")
+        cfg = _Cfg({"paths": {"assets": "assets"}}, root=root)
+
+        assert clip.resolve_lut(cfg, "") is None
+        assert clip.resolve_lut(cfg, "bold") == lut.resolve()
+        assert clip.resolve_lut(cfg, "bold.cube") == lut.resolve()
+        assert clip.resolve_lut(cfg, str(lut)) == lut.resolve()
+        try:
+            clip.resolve_lut(cfg, "missing")
+            raise AssertionError("expected a missing LUT to be refused")
+        except FileNotFoundError:
+            pass
+
+        work = root / "work"
+        work.mkdir()
+        rendered = []
+        saved_ffmpeg = clip.ffmpeg
+
+        def fake_ffmpeg(args, cwd=None):
+            rendered.append((list(args), cwd))
+            Path(args[-1]).write_bytes(b"x")
+
+        clip.ffmpeg = fake_ffmpeg
+        try:
+            clip.render_clip(
+                source=root / "source.mp4",
+                out=root / "out.mp4",
+                start=0,
+                length=5,
+                chain="scale=1:1,setsar=1[vout]",
+                cwd=work,
+                has_audio=False,
+                lut=lut,
+            )
+        finally:
+            clip.ffmpeg = saved_ffmpeg
+
+        graph = rendered[0][0][rendered[0][0].index("-filter_complex") + 1]
+        assert "lut3d=file=lut3d.cube" in graph, graph
+        assert (work / "lut3d.cube").read_text(encoding="utf-8") == "LUT_3D_SIZE 2\n"
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "LUT names resolve under assets/openshot/luts and render as lut3d"
+
+
+def check_trim_clip():
+    import shutil
+
+    from . import trim
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = Path(tmp) / "clip.mp4"
+        clip.write_bytes(b"x")
+        sidecar = clip.with_suffix(".json")
+        sidecar.write_text(
+            json.dumps({"title": "T", "start": 10.0, "duration": 30.0, "file": str(clip)}),
+            encoding="utf-8",
+        )
+
+        calls = []
+        saved_probe, saved_ffmpeg = trim.ffprobe_duration, trim.ffmpeg
+        trim.ffprobe_duration = lambda path: 30.0
+
+        def fake_ffmpeg(args, cwd=None):
+            calls.append(list(args))
+            Path(args[-1]).write_bytes(b"trimmed")
+
+        trim.ffmpeg = fake_ffmpeg
+        try:
+            out = trim.trim_clip(clip, "5", "15")
+        finally:
+            trim.ffprobe_duration, trim.ffmpeg = saved_probe, saved_ffmpeg
+
+        assert out.name == "clip-trimmed.mp4", out
+        data = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+        assert data["duration"] == 10.0, data
+        assert data["start"] == 15.0, data
+        assert data["trimmed_from"] == str(clip), data
+        args = calls[0]
+        assert args[args.index("-ss") + 1] == "5.000", args
+        assert args[args.index("-t") + 1] == "10.000", args
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "trim writes a new clip and shifts the sidecar start/duration"
+
+
+def check_menu_preview_trim():
+    import builtins
+    import subprocess
+
+    import menu
+
+    clip = Path("clip1.mp4")
+    calls = []
+    previews = []
+
+    def fake_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(
+            args, 0, json.dumps({"file": "clip1-trimmed.mp4", "duration": 5}), ""
+        )
+
+    saved = (
+        menu.out_clips,
+        menu.preview_file,
+        menu.run_live,
+        builtins.input,
+    )
+    menu.out_clips = lambda: [clip]
+    menu.preview_file = lambda path: previews.append(str(path))
+    menu.run_live = fake_run
+
+    answers = iter(["1", "p"])
+    builtins.input = lambda prompt="": next(answers)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_preview_trim()
+    finally:
+        builtins.input = saved[3]
+
+    assert previews == [str(clip)], previews
+
+    calls.clear()
+    previews.clear()
+    answers = iter(["1", "t", "2", "8", "N"])
+    builtins.input = lambda prompt="": next(answers)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_preview_trim()
+    finally:
+        (
+            menu.out_clips,
+            menu.preview_file,
+            menu.run_live,
+            builtins.input,
+        ) = saved
+
+    assert calls == [["trim", "--file", str(clip), "--start", "2", "--end", "8"]], calls
+    return "the menu can preview a clip and trim it with a start/end"
+
+
 def check_rerender_id_lookup():
     import shutil
 
@@ -2014,6 +2241,65 @@ def check_rerender_missing_fields():
             assert "could not read" in str(exc), exc
         shutil.rmtree(tmp, ignore_errors=True)
     return "old sidecars are refused by name; broken JSON is a message, not a traceback"
+
+
+def check_rerender_style():
+    import shutil
+
+    from . import rerender
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        source = out / "source.mp4"
+        source.write_bytes(b"x")
+        stem = "20260101-120000-source-clip1"
+        meta = {
+            "source": str(source),
+            "start": 0.0,
+            "duration": 25.0,
+            "channel": "stream-test",
+            "layout": "split",
+            "facecam": "0:0:100:100",
+            "split_ratio": 0.45,
+            "hook": "a hook",
+            "credit": "@stream-test",
+            "captions": True,
+            "style": "card",
+            "title": "T",
+            "description": "D",
+            "source_url": "https://youtube.com/@stream-test",
+        }
+        (out / f"{stem}.mp4").write_bytes(b"x")
+        (out / f"{stem}.json").write_text(json.dumps(meta), encoding="utf-8")
+        cfg = _Cfg(
+            {
+                "paths": {"out": tmp, "work": tmp},
+                "allowed_sources": {"stream-test": {"credit": "@stream-test"}},
+            },
+            root=tmp,
+        )
+
+        saved_probe, saved_render = clip.probe, clip.render_clip
+        rendered = []
+        clip.probe = lambda path: {
+            "width": 1280, "height": 720, "duration": 60.0, "has_audio": True
+        }
+
+        def fake_render(**kwargs):
+            rendered.append(kwargs)
+            Path(kwargs["out"]).write_bytes(b"x")
+
+        clip.render_clip = fake_render
+        try:
+            new = rerender.rerender(cfg, stem, style="reel")
+        finally:
+            clip.probe, clip.render_clip = saved_probe, saved_render
+
+        assert new["style"] == "reel" and new["layout"] == "crop", new
+        assert "vstack" not in rendered[0]["chain"], rendered[0]["chain"]
+        assert "crop=1080:1920" in rendered[0]["chain"], rendered[0]["chain"]
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "rerender --style reel converts an existing clip to full-screen"
 
 
 def check_rerender_no_network():
@@ -2306,6 +2592,42 @@ def check_fetch_url_mismatch():
         assert not downloaded, downloaded
         shutil.rmtree(tmp, ignore_errors=True)
     return "a link from another channel is refused from metadata, before downloading"
+
+
+def check_fetch_link_only():
+    import shutil
+
+    from . import fetch
+
+    meta = {
+        "uploader": "somebody-else",
+        "channel": "somebody-else",
+        "channel_id": "UCsomebody",
+        "title": "a video",
+        "duration": 60,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp)
+
+        def fake_download(url, dest, height=1080, section=None, cookies_from_browser=""):
+            dest = Path(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+            out = dest / "somebody-download.mp4"
+            out.write_bytes(b"x")
+            return out
+
+        saved_dump, saved_dl = fetch._dump_metadata, fetch._download
+        fetch._dump_metadata = lambda url, timeout=120, cookies_from_browser="": meta
+        fetch._download = fake_download
+        try:
+            info = fetch.fetch(cfg, "", "https://youtu.be/abc")
+        finally:
+            fetch._dump_metadata, fetch._download = saved_dump, saved_dl
+
+        assert info["channel"] == "somebody-else", info
+        assert info["file"].endswith("somebody-download.mp4"), info
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "a link-only fetch derives the channel from the video metadata"
 
 
 def check_fetch_live_and_length():
@@ -3238,15 +3560,15 @@ def check_menu_no_game_check():
                 calls.append(list(args))
                 return subprocess.CompletedProcess(args, 0, json.dumps([]), "")
 
-            answers = iter([str(source), "stream-test", answer])
-            saved_run, saved_input = menu.run_command, builtins.input
-            menu.run_command = fake_run
+            answers = iter([str(source), "stream-test", answer, ""])
+            saved_run, saved_input = menu.run_live, builtins.input
+            menu.run_live = fake_run
             builtins.input = lambda prompt="": next(answers)
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     menu.action_file()
             finally:
-                menu.run_command, builtins.input = saved_run, saved_input
+                menu.run_live, builtins.input = saved_run, saved_input
             return calls
 
         no_game = run_with("N")
@@ -3259,6 +3581,8 @@ def check_menu_no_game_check():
         "--channel",
         "stream-test",
         "--no-game-check",
+        "--style",
+        "reel",
     ], no_game
     assert default_yes[0] == [
         "clip",
@@ -3266,6 +3590,8 @@ def check_menu_no_game_check():
         str(source),
         "--channel",
         "stream-test",
+        "--style",
+        "reel",
     ], default_yes
     return "the menu asks about gameplay; N adds --no-game-check, default Y does not"
 
@@ -3278,7 +3604,12 @@ def check_menu_link_flow():
 
     calls = []
     fetch_json = json.dumps(
-        {"file": r"C:\videos\exact-download.mp4", "title": "x"}, indent=2
+        {
+            "file": r"C:\videos\exact-download.mp4",
+            "title": "x",
+            "channel": "stream-test",
+        },
+        indent=2,
     )
     clip_json = json.dumps(
         [{"file": r"C:\out\clip1.mp4"}, {"file": r"C:\out\clip2.mp4"}], indent=2
@@ -3292,18 +3623,19 @@ def check_menu_link_flow():
             )
         return subprocess.CompletedProcess(args, 0, "[  0.2s] clipping\n" + clip_json, "")
 
-    answers = iter(["stream-test", "https://youtu.be/abc", "02:00:00", "02:05:00", "Y"])
-    saved_run, saved_input = menu.run_command, builtins.input
-    menu.run_command = fake_run
+    answers = iter(["https://youtu.be/abc", "02:00:00", "02:05:00", "Y", ""])
+    saved_run, saved_input = menu.run_live, builtins.input
+    menu.run_live = fake_run
     builtins.input = lambda prompt="": next(answers)
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
             menu.action_link()
     finally:
-        menu.run_command, builtins.input = saved_run, saved_input
+        menu.run_live, builtins.input = saved_run, saved_input
 
     assert calls[0][0] == "fetch", calls
+    assert "--channel" not in calls[0], calls[0]
     assert calls[0][-4:] == ["--start", "02:00:00", "--end", "02:05:00"], calls[0]
     assert calls[1] == [
         "clip",
@@ -3311,11 +3643,13 @@ def check_menu_link_flow():
         r"C:\videos\exact-download.mp4",
         "--channel",
         "stream-test",
+        "--style",
+        "reel",
     ], calls[1]
     text = out.getvalue()
     assert "exact-download.mp4" in text, text
     assert "clip1.mp4" in text and "clip2.mp4" in text, text
-    return "link flow clips exactly the file fetch returned, then lists the clip names"
+    return "link flow takes only a URL, derives the channel, then clips the exact returned file"
 
 
 def check_menu_file_path():
@@ -3335,19 +3669,27 @@ def check_menu_file_path():
                 args, 0, json.dumps([{"file": str(Path(tmp) / "clip1.mp4")}]), ""
             )
 
-        answers = iter([f'  "{source}"  ', "stream-test", "Y"])
-        saved_run, saved_input = menu.run_command, builtins.input
-        menu.run_command = fake_run
+        answers = iter([f'  "{source}"  ', "stream-test", "Y", ""])
+        saved_run, saved_input = menu.run_live, builtins.input
+        menu.run_live = fake_run
         builtins.input = lambda prompt="": next(answers)
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
                 menu.action_file()
         finally:
-            menu.run_command, builtins.input = saved_run, saved_input
+            menu.run_live, builtins.input = saved_run, saved_input
 
     assert calls == [
-        ["clip", "--file", str(source), "--channel", "stream-test"]
+        [
+            "clip",
+            "--file",
+            str(source),
+            "--channel",
+            "stream-test",
+            "--style",
+            "reel",
+        ]
     ], calls
     return "a pasted or dragged file path has its surrounding quotes stripped"
 
@@ -3368,14 +3710,14 @@ def check_menu_upload_templates():
     saved = (
         menu.out_clips,
         menu.upload_templates,
-        menu.run_command,
+        menu.run_live,
         builtins.input,
     )
     menu.out_clips = lambda: [clip]
     menu.upload_templates = lambda: [
         {"name": "YT Private", "platform": "youtube", "privacy": "private"}
     ]
-    menu.run_command = fake_run
+    menu.run_live = fake_run
     answers = iter(["1", "1"])
     builtins.input = lambda prompt="": next(answers)
     try:
@@ -3385,7 +3727,7 @@ def check_menu_upload_templates():
         (
             menu.out_clips,
             menu.upload_templates,
-            menu.run_command,
+            menu.run_live,
             builtins.input,
         ) = saved
 
@@ -3470,6 +3812,9 @@ CHECKS: list[tuple[str, object]] = [
     ("moments timestamps", check_moment_timestamps),
     ("moments planning", check_moment_planning),
     ("moments loudness fallback", check_moment_fallback),
+    ("chat replay parsing", check_livechat_parse),
+    ("chat-centred moments", check_chat_moments),
+    ("fetch live-chat args", check_fetch_chat_args),
     ("moments chat stub", check_moment_chat_stub),
     ("moments transcript windows", check_transcript_windows),
     ("moments transcript cache", check_transcript_cache),
@@ -3489,11 +3834,16 @@ CHECKS: list[tuple[str, object]] = [
     ("caption coverage", check_caption_coverage),
     ("rerender id lookup", check_rerender_id_lookup),
     ("rerender missing sidecar fields", check_rerender_missing_fields),
+    ("rerender style template", check_rerender_style),
+    ("LUT grading", check_lut_grading),
+    ("trim clip sidecar", check_trim_clip),
+    ("menu preview and trim", check_menu_preview_trim),
     ("rerender makes no network call", check_rerender_no_network),
     ("publish quota guard", check_publish_quota_guard),
     ("publish youtube api is mocked", check_publish_mocked_api),
     ("publish instagram stub", check_instagram_stub),
     ("fetch url/channel mismatch", check_fetch_url_mismatch),
+    ("fetch link-only derives channel", check_fetch_link_only),
     ("fetch live stream + length cap", check_fetch_live_and_length),
     ("fetch saves metadata", check_fetch_metadata_saved),
     ("fetch caps quality at 1080p", check_fetch_format_cap),

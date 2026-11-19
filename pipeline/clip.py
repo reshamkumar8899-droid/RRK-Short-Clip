@@ -26,7 +26,7 @@ from .util import ffmpeg, ffprobe_duration, log, slugify, warn
 
 DEFAULT_TARGET = 30.0
 LAYOUTS = ("crop", "pad", "split")
-STYLES = ("card", "plain")
+STYLES = ("card", "reel", "plain")
 
 
 # --------------------------------------------------------------------- clip window
@@ -248,6 +248,33 @@ def style_settings(cfg, override: str | None = None) -> str:
     if style not in STYLES:
         raise ValueError(f"layout.style must be one of: {', '.join(STYLES)}")
     return style
+
+
+def resolve_lut(cfg, value: str = "") -> Path | None:
+    """A .cube path, or a name looked up under assets/openshot/luts."""
+    text = str(value or cfg("video.lut", "") or "").strip()
+    if not text:
+        return None
+    requested = Path(text).expanduser()
+    luts_dir = cfg.file("paths.assets", "assets") / "openshot" / "luts"
+    candidates: list[Path] = []
+    if requested.is_absolute():
+        candidates.append(requested)
+    else:
+        candidates.append(Path.cwd() / requested)
+        candidates.append(cfg.file("paths.assets", "assets") / requested)
+        candidates.append(luts_dir / requested)
+        if requested.suffix == "":
+            candidates.append(luts_dir / f"{requested.name}.cube")
+    name = requested.name if requested.suffix else f"{requested.name}.cube"
+    if luts_dir.exists():
+        candidates.extend(sorted(luts_dir.rglob(name)))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(
+        f"no such LUT: {text} - pass a .cube path or a name under assets/openshot/luts"
+    )
 
 
 def card_settings(cfg, w: int, h: int, ratio: float) -> dict:
@@ -1179,16 +1206,18 @@ def loudness_score(start: float, end: float, series: list[tuple[float, float]]) 
     return round(max(0.0, min(1.0, (mean + 60.0) / 60.0)), 4)
 
 
-def chat_spikes(source: Path | None, duration: float) -> list[tuple[float, float]]:
+def chat_spikes(
+    source: Path | None, duration: float, cfg=None
+) -> list[tuple[float, float]]:
     """Chat activity as (timestamp, score 0..1) pairs.
 
-    TODO: parse a chat replay (YouTube live-chat JSON, Twitch VOD chat) that sits
-    next to the source, bucket the messages into ~10s bins and normalise the rate
-    to 0..1. Returning [] means "no chat signal", and `combined_score` then
-    renormalises the weights of the signals that do exist - so this can be filled
-    in later without touching the ranking.
+    A finished live stream's chat replay sits next to the video (yt-dlp writes
+    `<name>.live_chat.json`). Returning [] means "no chat signal", and
+    `combined_score` then renormalises the weights of the signals that do exist.
     """
-    return []
+    from . import livechat
+
+    return livechat.spikes(source, duration, cfg)
 
 
 def spike_score(
@@ -1210,6 +1239,55 @@ def combined_score(llm_rank: float, loudness: float, chat: float | None = None) 
         parts.append((CHAT_WEIGHT, chat))
     total = sum(weight for weight, _ in parts) or 1.0
     return round(sum(weight * value for weight, value in parts) / total, 4)
+
+
+def chat_moments(
+    spikes: list[tuple[float, float]] | None,
+    series: list[tuple[float, float]],
+    duration: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+    transcript: list[dict] | None = None,
+) -> list[dict]:
+    """Candidate windows centred on the strongest chat peaks."""
+    if not spikes or count <= 0:
+        return []
+    target = min(max(DEFAULT_TARGET, min_len), max_len)
+    chosen: list[dict] = []
+    for when, chat in sorted(spikes, key=lambda item: item[1], reverse=True):
+        if chat < 0.55:
+            continue
+        start, length = fit_window(when - target / 2.0, target, duration, min_len, max_len)
+        end = start + length
+        if transcript:
+            start, end = snap_window(start, end, transcript, duration, min_len, max_len)
+            length = round(end - start, 3)
+            if length < min_len - 0.05 or length > max_len + 0.05:
+                continue
+        if any(
+            start < other["end"] + 1.0 and other["start"] < end + 1.0
+            for other in chosen
+        ):
+            continue
+        loudness = loudness_score(start, end, series)
+        chat_score = spike_score(start, end, spikes)
+        chosen.append(
+            {
+                "start": start,
+                "end": end,
+                "length": round(end - start, 3),
+                "reason": f"chat spike ({chat_score or 0.0:.2f})",
+                "hook": "",
+                "llm": 0.55,
+                "loudness": loudness,
+                "chat": chat_score,
+                "score": combined_score(0.55, loudness, chat_score),
+            }
+        )
+        if len(chosen) >= count:
+            break
+    return chosen
 
 
 def sentence_ends(words: list[dict]) -> list[float]:
@@ -1303,15 +1381,17 @@ def plan_moments(
     source: Path | None = None,
 ) -> list[dict]:
     """Ask the LLM for moments, validate them, blend in loudness/chat, snap, dedupe."""
-    if not transcript or count <= 0 or not llm.available(cfg):
+    if count <= 0:
         return []
+    spikes = chat_spikes(source, duration, cfg)
+    if not transcript or not llm.available(cfg):
+        return chat_moments(spikes, series, duration, count, min_len, max_len, transcript)
 
     windows = transcript_windows(
         transcript,
         int(cfg("moments.window_words", WINDOW_WORDS)),
         int(cfg("moments.max_windows", MAX_WINDOWS)),
     )
-    spikes = chat_spikes(source, duration)
     candidates: list[dict] = []
     for index, window in enumerate(windows, start=1):
         log(f"asking the LLM for moments (window {index}/{len(windows)})")
@@ -1332,8 +1412,11 @@ def plan_moments(
             moment["llm"] = round(max(0.1, 1.0 - position * 0.1), 3)
             candidates.append(moment)
 
-    if not candidates:
+    if not candidates and not spikes:
         return []
+    candidates.extend(
+        chat_moments(spikes, series, duration, count, min_len, max_len, transcript)
+    )
 
     for moment in candidates:
         moment["loudness"] = loudness_score(moment["start"], moment["end"], series)
@@ -1589,6 +1672,7 @@ def render_clip(
     watermark_placement=None,
     sfx_effects: list[dict] | None = None,
     cfg=None,
+    lut: Path | None = None,
 ) -> None:
     """Encode one vertical clip from `source`.
 
@@ -1618,6 +1702,12 @@ def render_clip(
         next_input = 2
 
     graph = chain
+    if lut is not None:
+        # ffmpeg runs with cwd=work; a local copy avoids Windows path escaping
+        # in the filtergraph. The LUT is applied before the watermark/captions.
+        shutil.copyfile(lut, Path(cwd) / "lut3d.cube")
+        graph = graph.replace("[vout]", "[vprelut]", 1)
+        graph = f"{graph};[vprelut]lut3d=file=lut3d.cube[vout]"
     video_label = "[vout]"
     # The image watermark goes under the .ass burn, so captions always win.
     if watermark_image is not None and watermark_placement is not None:
@@ -1789,12 +1879,21 @@ def clip_video(
     forced_hook: str = "",
     style: str | None = None,
     require_game: bool | None = None,
+    lut: str = "",
 ) -> list[dict]:
     if layout not in LAYOUTS + ("auto",):
         raise ValueError(f"layout must be one of auto, {', '.join(LAYOUTS)}")
     if min_len < 3 or max_len <= min_len:
         raise ValueError("need 3 <= --min < --max")
     style = style_settings(cfg, style)
+    if style == "reel":
+        # The reference-reel look: the game fills the whole frame, with the
+        # hook at the top, captions low and the credit above the bottom UI.
+        layout = "crop"
+        log("template: reel (full-screen game, captions low)")
+    lut_path = resolve_lut(cfg, lut)
+    if lut_path is not None:
+        log(f"LUT: {lut_path.name}")
     if split_ratio is not None:
         ratio = float(split_ratio)
     elif style == "card":
@@ -2141,6 +2240,7 @@ def clip_video(
             watermark_placement=wm_placement,
             sfx_effects=effects,
             cfg=cfg,
+            lut=lut_path,
         )
 
         if index == 1:
@@ -2184,6 +2284,7 @@ def clip_video(
                 "hook_enabled": hook_enabled,
                 "bottom": str(bottom_path) if bottom_path else "",
                 "watermark": wm.mode,
+                "lut": str(lut_path) if lut_path else "",
                 "sfx_count": len(effects),
             }
         )

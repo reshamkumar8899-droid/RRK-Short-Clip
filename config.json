@@ -26,7 +26,8 @@
                   "height":  1920,
                   "fps":  30,
                   "crf":  19,
-                  "preset":  "medium"
+                  "preset":  "medium",
+                  "lut":  ""
               },
     "photo_zoom":  true,
     "music_volume":  0.1,
@@ -110,7 +111,8 @@
                   "max_hours":  4,
                   "max_height":  1080,
                   "cookies_from_browser":  "",
-                  "browser_profile":  ""
+                  "browser_profile":  "",
+                  "live_chat":  true
               },
     "publish":  {
                     "youtube":  {
@@ -127,7 +129,9 @@
                     "chunk_seconds":  600,
                     "overlap_seconds":  15,
                     "window_words":  12000,
-                    "max_windows":  12
+                    "max_windows":  12,
+                    "chat_bucket":  10,
+                    "chat_window":  30
                 },
     "allowed_sources":  {
 

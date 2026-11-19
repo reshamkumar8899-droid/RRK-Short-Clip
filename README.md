@@ -79,9 +79,26 @@ cuts them, reframes to 1080x1920 and writes the same `.json` sidecar.
 | `--layout` | `auto` | `auto` = `split` when a facecam box is known, else `crop`; `pad` keeps the whole frame over a blurred copy |
 | `--facecam` | from config | `x:y:w:h` webcam box in source pixels (expanded by `facecam_margin` so heads are not cut) |
 | `--split-ratio` | `split_ratio` | creator pane share of the frame; 0.45 = 45% top, 55% bottom |
+| `--style` | `layout.style` | `card`, `reel` or `plain`. `reel` = full-screen game, top hook, large low captions, credit |
+| `--lut` | `video.lut` | `.cube` LUT path or a name under `assets/openshot/luts` |
 | `--bottom` | - | loop this video, muted, as the bottom pane (talking-only mode) |
 | `--captions` | `auto` | `auto` uses faster-whisper when installed, `off` skips transcription |
 | `--keep-work` | | keep intermediate files in `work/` |
+
+### Reel template
+
+Use `--style reel` (or choose **Template 1** in the menu) for the reference-reel look: the game fills
+the whole 1080x1920 frame, the hook sits in a rounded box at the top, captions are large and low,
+and the credit stays above the bottom UI. There is no facecam card or split.
+
+```powershell
+run.py clip --file "D:\vods\stream.mp4" --style reel
+run.py rerender 20261118-234802-demo-6min-clip1 --style reel   # convert an existing clip
+```
+
+The menu's **[1] Make clips from a LINK** and **[2] Make clips from a FILE** ask which template to
+use; Reel is the default and Card is option 2. The extra text line at the very bottom of the
+reference image is the source video's own subtitle, not something this pipeline adds.
 
 ### Split layout and facecam detection
 
@@ -294,6 +311,8 @@ LLM call or searching for moments again.
 |---|---|
 | `--facecam x:y:w:h` | overrides the recorded webcam box (also switches a crop to a split) |
 | `--split-ratio 0.4` | creator pane share of the frame, 0.25-0.75 |
+| `--style card\|reel\|plain` | change the visual template; `reel` converts the clip to full-screen |
+| `--lut <name\|path>` | apply a `.cube` LUT (from `assets/openshot/luts` or a path) |
 | `--no-hook` | drop the hook text for this version |
 | `--captions` / `--no-captions` | force karaoke captions on or off (the credit is always burned) |
 
@@ -356,9 +375,11 @@ videos may start private. That is normal - flip them public in YouTube Studio or
 | `run.py selftest` | offline regression checks: fallback chain, cooldown, caption timing and style, hook/credit placement, b-roll picker, upload body, clip maths, moment validation, the transcript cache and rerendering |
 | `run.py clip --file x.mp4` | cuts vertical shorts out of a long video (see "Clipping mode") |
 | `run.py rerender <clip_id>` | rebuilds one clip with a new layout or split ratio (no LLM, no new moment search) |
+| `run.py trim --file out/x.mp4 --start 0:00:02 --end 0:00:08` | writes `x-trimmed.mp4` + sidecar; `--start` defaults to 0, `--end` to the clip end |
 | `run.py upload --file out/x.mp4 --template "YouTube Private"` | uploads an existing clip in one step using a named template from `upload.templates` |
 | `run.py upload --file out/x.mp4 --dry-run` | shows what would be uploaded without sending anything |
-| `run.py fetch --channel <name> --url <link>` | downloads one video (1080p max), optionally `--clip`; `--start 00:10:00 --end 00:12:30` saves only that range (the length cap then applies to the range) |
+| `run.py fetch --url <link>` | downloads one video (1080p max), optionally `--clip`; `--channel <name>` is optional and only verifies the uploader |
+| `run.py fetch --url <finished-live-link>` | VOD of a finished live stream; downloads its chat replay and uses chat spikes as moment candidates (`--no-live-chat` disables) |
 | `run.py ideas -n 10` | prints topic ideas (skips topics already used) |
 | `run.py make --topic "..."` | renders one video |
 | `run.py batch -n 3` | ideas -> videos, one after another |
@@ -520,27 +541,31 @@ quota exhaustion.
 ## Fetching from a link
 
 `run.py clip` takes a local file. `run.py fetch` takes a **link**, downloads it with yt-dlp, and
-optionally clips it.
+optionally clips it. The channel is read from the video's metadata, so you only need the URL:
 
 ```powershell
 # download only, at 1080p max, metadata saved beside the file
-run.py fetch --channel your-channel --url "https://www.youtube.com/watch?v=..."
+run.py fetch --url "https://www.youtube.com/watch?v=..."
 
 # download and immediately cut clips into out/
-run.py fetch --channel your-channel --url "https://..." --clip
+run.py fetch --url "https://..." --clip
+
+# optional: pin the expected uploader and refuse anything else
+run.py fetch --channel your-channel --url "https://..."
 ```
 
 **The order of checks is the point.** Nothing is downloaded until these pass:
 
-1. **The link's metadata is read first** (`yt-dlp --dump-json`, no video bytes), and the uploader
-   must match `--channel`. A link to somebody else's video is refused here rather than after a
-   2 GB download. Matching is loose on punctuation and case, so `@Your.Channel` and `your_channel`
-   are one channel - but a genuinely different uploader is always refused, and the message shows
-   whose video it actually is.
+1. **The link's metadata is read first** (`yt-dlp --dump-json`, no video bytes). If you passed
+   `--channel`, the uploader must match it. A link to somebody else's video is refused here rather
+   than after a 2 GB download. Matching is loose on punctuation and case, so `@Your.Channel` and
+   `your_channel` are one channel - but a genuinely different uploader is always refused, and the
+   message shows whose video it actually is. Without `--channel`, the uploader is taken from the
+   video and used for the credit.
 
    **Add `channel_id` and the match becomes exact.** A display name can be changed, and an
-   impostor can copy it; the `UC...` id cannot be. When the allow-list entry records one, `fetch`
-   compares `channel_id` exactly and ignores the name entirely. Without it, `fetch` falls back to
+   impostor can copy it; the `UC...` id cannot be. When you pass `--channel` and the allow-list
+   entry records one, `fetch` compares `channel_id` exactly and ignores the name entirely. Without it, `fetch` falls back to
    the name match and warns that an id would be safer.
 
    ```json
@@ -567,6 +592,59 @@ Clip from @your-channel - https://www.youtube.com/watch?v=...
 
 > **On downloading other people's streams:** there is no permission gate now. You are responsible
 > for having the rights to the footage you download and clip.
+
+## Live streams and chat engagement
+
+**Finished live streams** are supported. Pass the stream/VOD link; `fetch` downloads the video and,
+when `fetch.live_chat` is true (default), also the `live_chat` replay with yt-dlp. The chat file sits
+next to the video as `<name>.live_chat.json`, so `clip` finds it automatically.
+
+Chat messages are weighted (normal = 1, membership = 2, paid = 3), bucketed every 10 seconds, and
+smoothed over 30 seconds (`moments.chat_bucket` / `moments.chat_window`). Strong chat peaks:
+
+- become candidate 30-second windows even when the LLM did not propose them;
+- re-rank LLM moments through `combined_score` (LLM + loudness + chat);
+- show up in the sidecar as `chat` and in the log as `chat replay: ...`.
+
+If you already have a local video, put `video.live_chat.json` next to it and run `clip --file ...`.
+A section download gets a `<name>.chat_offset.json` so the chat timestamps line up with the range.
+
+**Live streams still running are still refused.** There is no reliable way to record both the video
+and its live chat in one pass here; wait until the stream ends and fetch the VOD, or use a separate
+live recorder and then clip the recording. `fetch --no-live-chat` keeps the old audio/LLM-only path.
+
+## OpenShot assets and LUT grading
+
+The `assets/openshot/` folder contains a curated subset of OpenShot's rendering assets: 50 `.cube`
+LUTs, 50 SVG titles, 7 SVG transition masks and 1,239 OpenMoji SVGs. See
+[`assets/openshot/README.md`](assets/openshot/README.md) for source paths, counts and licensing
+(OpenShot is GPLv3; OpenMoji is CC BY-SA 4.0).
+
+Apply a LUT to a clip (before the watermark/captions are burned):
+
+```powershell
+run.py clip --file "D:\vods\stream.mp4" --style reel --lut teal_cinema
+run.py rerender <clip_id> --style reel --lut "cinematic_&_blockbuster/teal_&_orange_cinema"
+```
+
+`--lut` also accepts a full `.cube` path. Bare names are searched recursively under
+`assets/openshot/luts/`, so the category folder is optional. Set `video.lut` in `config.json` to
+make a LUT the default. Titles, transitions and emoji sprites are copied for future overlays; only
+LUTs are wired into rendering right now.
+
+## Preview and manual trim
+
+Menu **[7] Preview / trim a clip** lists the clips in `out/`; choose one, then `p` opens it in your
+default player or `t` trims it. Trimming asks for a start and end (HH:MM:SS, MM:SS or seconds),
+writes `<name>-trimmed.mp4` next to the original, updates the sidecar's `start`/`duration`, and
+leaves the original untouched. It can preview the trimmed file when done.
+
+```powershell
+run.py trim --file "out\20261119-202319-ev14-2ayyi-ishowspeed-getting-wild-clip3.mp4" --start 0:00:02 --end 0:00:08
+```
+
+The other comparison rows (manual multi-track timeline, transitions, animations, speed changes,
+audio mixing, ComfyUI noise/scene/background tools) are not part of this pipeline yet.
 
 ## Later: Instagram / TikTok
 

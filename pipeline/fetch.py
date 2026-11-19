@@ -8,6 +8,7 @@ The order of operations is the point of this module:
    fetched, and the uploader must match the channel you named. A link to somebody
    else's video is refused here, not after a 2 GB download;
 3. live streams still running and videos over the length cap are refused;
+   a finished live stream's chat replay is downloaded when available;
 4. only then is the video downloaded, at 1080p maximum.
 
 Browser cookies are optional. When `fetch.cookies_from_browser` is set, yt-dlp
@@ -353,6 +354,61 @@ def build_download_args(
     return args
 
 
+def build_chat_args(
+    url: str,
+    out_tmpl: str,
+    cookies_from_browser: str = "",
+) -> list[str]:
+    """yt-dlp arguments that fetch only the finished stream's chat replay."""
+    args = [
+        "--no-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "--write-subs",
+        "--sub-langs", "live_chat",
+        "--sub-format", "json",
+        "--force-overwrites",
+        "-o", out_tmpl,
+    ]
+    args += _cookie_args(cookies_from_browser)
+    args.append(url)
+    return args
+
+
+def _download_chat(url: str, video: Path, cookies_from_browser: str = "") -> Path | None:
+    """Chat is optional: a failure warns and leaves the audio/LLM path alone."""
+    base = str(video.with_suffix(""))
+    out_tmpl = base + ".%(ext)s"
+    before = {path.name for path in video.parent.glob("*.json")}
+    log("downloading the live-chat replay ...")
+    try:
+        p = _run(build_chat_args(url, out_tmpl, cookies_from_browser))
+    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+        warn(f"could not download the live-chat replay: {exc}")
+        return None
+    if p.returncode != 0:
+        if cookies_from_browser:
+            safe = _cookie_failure_message(cookies_from_browser, p)
+            if safe:
+                warn(safe)
+                return None
+        warn("live-chat replay was not available; clipping from audio and transcript only")
+        return None
+
+    fresh = [
+        path for path in video.parent.glob("*.json")
+        if path.name not in before and "chat" in path.name.lower()
+    ]
+    if not fresh:
+        warn("yt-dlp wrote no live-chat file; clipping from audio and transcript only")
+        return None
+    fresh.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    target = video.with_suffix(".live_chat.json")
+    if fresh[0].resolve() != target.resolve():
+        fresh[0].replace(target)
+    return target
+
+
 def _download(
     url: str,
     dest_dir: Path,
@@ -413,20 +469,18 @@ def fetch(
     start: str | None = None,
     end: str | None = None,
     cookies_from_browser: str | None = None,
+    download_chat: bool | None = None,
 ) -> dict:
     """Download one video. Returns a dict describing what was saved."""
     from . import clip as clipmod
     from . import sources
 
-    channel = str(channel or "").strip()
+    declared_channel = str(channel or "").strip()
     url = str(url or "").strip()
     if not url:
         raise FetchError("no --url given")
     if not url.lower().startswith(("http://", "https://")):
         raise FetchError(f"'{url}' is not a link - pass the full https:// video URL")
-
-    allowed = sources.resolve(cfg, channel)
-    log(f"channel: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
 
     # Optional: reuse the logged-in browser's cookies for gated links. Only the
     # browser name (and profile) is passed to yt-dlp; this process never reads
@@ -435,32 +489,38 @@ def fetch(
     if cookies:
         log(f"using browser cookies: {cookies}")
 
-    # 2. metadata BEFORE the download, so a wrong link costs nothing.
-    # The "no channel_id" warning belongs here, before the lookup: it is advice
-    # about the allow-list entry, and it would be lost if the fetch then failed.
-    expected_id = str(getattr(allowed, "channel_id", "") or "").strip()
-    if not expected_id:
-        warn(
-            f"allowed_sources[{allowed.name!r}] has no channel_id, so this link is matched by "
-            "display name only. A name can be changed or copied by an impostor - add the UC... id "
-            f'to be certain:\n  "{allowed.name}": {{ "channel_id": "UC..." }}'
-        )
+    # Metadata first, so a wrong link costs nothing. When no --channel was given,
+    # trust the video's own uploader and use that for the credit/clip step.
     meta = _dump_metadata(url, cookies_from_browser=cookies)
-    if not uploader_matches(channel, meta, expected_id):
-        if expected_id:
+    channel = declared_channel or str(
+        meta.get("channel") or meta.get("uploader") or meta.get("uploader_id") or "unknown"
+    ).strip()
+    allowed = sources.resolve(cfg, channel)
+    log(f"channel: {allowed.name}" + (f" ({allowed.campaign})" if allowed.campaign else ""))
+
+    if declared_channel:
+        expected_id = str(getattr(allowed, "channel_id", "") or "").strip()
+        if not expected_id:
+            warn(
+                f"allowed_sources[{allowed.name!r}] has no channel_id, so this link is matched by "
+                "display name only. A name can be changed or copied by an impostor - add the UC... id "
+                f'to be certain:\n  "{allowed.name}": {{ "channel_id": "UC..." }}'
+            )
+        if not uploader_matches(channel, meta, expected_id):
+            if expected_id:
+                raise FetchError(
+                    f"that link belongs to channel id "
+                    f"'{meta.get('channel_id') or 'unknown'}' "
+                    f"({meta.get('uploader') or meta.get('channel') or 'unknown channel'}), "
+                    f"not the recorded id '{expected_id}' for '{channel}'. Refusing.\n"
+                    f"  title: {meta.get('title') or '-'}"
+                )
             raise FetchError(
-                f"that link belongs to channel id "
-                f"'{meta.get('channel_id') or 'unknown'}' "
-                f"({meta.get('uploader') or meta.get('channel') or 'unknown channel'}), "
-                f"not the recorded id '{expected_id}' for '{channel}'. Refusing.\n"
+                f"that link belongs to "
+                f"'{meta.get('uploader') or meta.get('channel') or 'an unknown channel'}', "
+                f"not '{channel}'. Refusing: only the channel you named may be clipped.\n"
                 f"  title: {meta.get('title') or '-'}"
             )
-        raise FetchError(
-            f"that link belongs to "
-            f"'{meta.get('uploader') or meta.get('channel') or 'an unknown channel'}', "
-            f"not '{channel}'. Refusing: only the channel you named may be clipped.\n"
-            f"  title: {meta.get('title') or '-'}"
-        )
 
     # 3. length and live checks, still before any bytes are fetched
     limit = float(max_hours if max_hours is not None else cfg("fetch.max_hours", DEFAULT_MAX_HOURS))
@@ -483,6 +543,25 @@ def fetch(
     path = _download(url, dest_dir, max_height, section, cookies)
     log(f"saved: {path}")
 
+    # Finished live streams have a chat replay. It sits next to the video, so the
+    # clip step finds it automatically and blends chat peaks into moment scoring.
+    replay = bool(meta.get("was_live")) or str(meta.get("live_status") or "") == "was_live"
+    want_chat = (
+        download_chat
+        if download_chat is not None
+        else bool(cfg("fetch.live_chat", True))
+    )
+    chat_path = None
+    if replay and want_chat:
+        chat_path = _download_chat(url, path, cookies)
+        if chat_path:
+            log(f"chat replay: {chat_path.name}")
+            if section:
+                shift = path.with_name(path.stem + ".chat_offset.json")
+                shift.write_text(
+                    json.dumps({"offset": round(section[0], 3)}), encoding="utf-8"
+                )
+
     info = {
         "file": str(path),
         "url": url,
@@ -500,6 +579,8 @@ def fetch(
         "range_seconds": round(section[1] - section[0], 3) if section else None,
         "width": meta.get("width"),
         "height": meta.get("height"),
+        "live_replay": replay,
+        "chat": str(chat_path) if chat_path else "",
         "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 

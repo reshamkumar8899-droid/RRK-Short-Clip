@@ -48,6 +48,7 @@ MENU_ITEMS = (
     ("4", "Upload a clip", "choose a template"),
     ("5", "Check that everything works", "doctor + selftest"),
     ("6", "Open the clips folder", "out/"),
+    ("7", "Preview / trim a clip", "watch, cut start/end"),
     ("0", "Exit", "leave the menu"),
 )
 
@@ -471,6 +472,32 @@ def run_command(args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
+def run_live(args: list[str]) -> subprocess.CompletedProcess:
+    """Run a long command and print its output as it arrives.
+
+    Fetching, transcription and rendering can take minutes; capturing the whole
+    output made the menu look frozen.
+    """
+    command = [venv_python(), str(ROOT / "run.py"), *args]
+    proc = subprocess.Popen(
+        command,
+        cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    chunks: list[str] = []
+    if proc.stdout is not None:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            chunks.append(line)
+    code = proc.wait()
+    return subprocess.CompletedProcess(command, code, "".join(chunks), "")
+
+
 def _ask(prompt: str) -> str:
     return input(prompt).strip()
 
@@ -481,16 +508,18 @@ def _gameplay() -> bool:
     return answer not in ("n", "no")
 
 
+def _clip_style() -> str:
+    """Visual template for this clip run. Reel is the reference full-screen look."""
+    print("  [1] Reel - full-screen game, big captions, top hook")
+    print("  [2] Card - facecam card on top, game below")
+    answer = input("Template (default 1): ").strip()
+    return "card" if answer == "2" else "reel"
+
+
 # --------------------------------------------------------------------------- actions
 
 
 def action_link() -> None:
-    channels = channel_names()
-    print("Allowed channels: " + (", ".join(channels) if channels else "(none)"))
-    channel = _ask("Channel: ")
-    if not channel:
-        err("No channel given.")
-        return
     link = _ask("Link: ")
     if not link:
         err("No link given.")
@@ -501,11 +530,12 @@ def action_link() -> None:
         warn_msg("Give both start and end, or neither.")
         return
     gameplay = _gameplay()
+    style = _clip_style()
 
-    args = ["fetch", "--channel", channel, "--url", link]
+    args = ["fetch", "--url", link]
     if start:
         args += ["--start", start, "--end", end]
-    fetched = run_command(args)
+    fetched = run_live(args)
     if fetched.returncode != 0:
         show_failure(fetched)
         return
@@ -517,11 +547,16 @@ def action_link() -> None:
         return
     ok(f"Saved download: {saved}")
 
-    # Clip the exact path fetch reported. Never "the newest file".
-    clip_args = ["clip", "--file", saved, "--channel", channel]
+    # Clip the exact path fetch reported, using the channel it read from the video.
+    channel = str(info.get("channel") or "") if isinstance(info, dict) else ""
+    clip_args = ["clip", "--file", saved]
+    if channel:
+        clip_args += ["--channel", channel]
     if not gameplay:
         clip_args.append("--no-game-check")
-    clipped = run_command(clip_args)
+    clip_args += ["--style", style]
+    print("Clipping... transcription and rendering can take a few minutes.")
+    clipped = run_live(clip_args)
     if clipped.returncode != 0:
         show_failure(clipped)
         return
@@ -550,17 +585,19 @@ def action_file() -> None:
         return
 
     channels = channel_names()
-    print("Allowed channels: " + (", ".join(channels) if channels else "(none)"))
-    channel = _ask("Channel: ")
-    if not channel:
-        err("No channel given.")
-        return
+    print("Known channels (optional): " + (", ".join(channels) if channels else "(none)"))
+    channel = _ask("Channel (optional, Enter to skip): ")
     gameplay = _gameplay()
+    style = _clip_style()
 
-    clip_args = ["clip", "--file", path, "--channel", channel]
+    clip_args = ["clip", "--file", path]
+    if channel:
+        clip_args += ["--channel", channel]
     if not gameplay:
         clip_args.append("--no-game-check")
-    clipped = run_command(clip_args)
+    clip_args += ["--style", style]
+    print("Clipping... transcription and rendering can take a few minutes.")
+    clipped = run_live(clip_args)
     if clipped.returncode != 0:
         show_failure(clipped)
         return
@@ -631,7 +668,7 @@ def action_upload() -> None:
         return
 
     print(f"\nUploading {clip.name} with '{template.get('name')}' ...")
-    proc = run_command(
+    proc = run_live(
         ["upload", "--file", str(clip), "--template", str(template.get("name") or "")]
     )
     show(proc.stdout)
@@ -672,6 +709,71 @@ def open_folder(folder: Path) -> None:
         subprocess.run(["xdg-open", str(folder)], check=False)
 
 
+def preview_file(path: Path) -> None:
+    """Open a clip in the system's default player."""
+    ok(f"Opening {Path(path).name} ...")
+    if os.name == "nt":
+        os.startfile(str(path))
+    elif sys.platform == "darwin":
+        subprocess.run(["open", str(path)], check=False)
+    else:
+        subprocess.run(["xdg-open", str(path)], check=False)
+
+
+def action_preview_trim() -> None:
+    clips = out_clips()
+    if not clips:
+        warn_msg("No clips in out/ yet.")
+        return
+
+    ok("Clips in out/:")
+    for index, clip in enumerate(clips, start=1):
+        meta = {}
+        sidecar = clip.with_suffix(".json")
+        if sidecar.exists():
+            try:
+                meta = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                meta = {}
+        duration = meta.get("duration")
+        detail = f" [{duration:.1f}s]" if isinstance(duration, (int, float)) else ""
+        title = str(meta.get("title") or "")
+        print(f"  [{index}] {clip.name}{detail}" + (f" - {title}" if title else ""))
+
+    choice = _ask(f"Clip number [1-{len(clips)}]: ")
+    try:
+        clip = clips[int(choice) - 1]
+    except (ValueError, IndexError):
+        err("Pick a clip number from the list.")
+        return
+
+    print(f"\n{clip}")
+    action = _ask("p = preview | t = trim | Enter = back: ").strip().lower()
+    if action == "p":
+        preview_file(clip)
+        return
+    if action != "t":
+        return
+
+    start = _ask("Start (HH:MM:SS, default 0): ")
+    end = _ask("End (HH:MM:SS, default end): ")
+    args = ["trim", "--file", str(clip), "--start", start or "0"]
+    if end:
+        args += ["--end", end]
+    proc = run_live(args)
+    if proc.returncode != 0:
+        show_failure(proc)
+        return
+    info = last_json(proc.stdout)
+    saved = str(info.get("file") or "") if isinstance(info, dict) else ""
+    if not saved:
+        ok("Trim finished; the new file is in out/.")
+        return
+    ok(f"Trimmed clip: {saved}")
+    if _ask("Preview the trimmed clip? (Y/N, default N): ").strip().lower() in ("y", "yes"):
+        preview_file(Path(saved))
+
+
 def action_open_folder() -> None:
     open_folder(_cfg().dir("paths.out", "out"))
 
@@ -690,6 +792,7 @@ _HANDLERS = {
     "4": action_upload,
     "5": action_checks,
     "6": action_open_folder,
+    "7": action_preview_trim,
 }
 
 
