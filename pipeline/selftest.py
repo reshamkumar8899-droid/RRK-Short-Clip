@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import tempfile
+import types
 from pathlib import Path
 
 from . import captions, clip, llm, script, sources, upload, visuals
@@ -1953,6 +1954,210 @@ def check_clip_relative_paths():
     return "relative --file and --bottom are absolute before clip_video runs"
 
 
+def check_look_template_save_list_show():
+    import contextlib
+    import io
+
+    import run as runmod
+
+    from . import templates
+
+    data = {
+        "layout": {"style": "card", "split_ratio": 0.40},
+        "split_ratio": 0.50,
+        "captions": {"enabled": True, "position": "bottom", "script": "roman"},
+        "hook": {"enabled": False},
+        "watermark": {"enabled": True, "text": "RRK"},
+        "bottom": "",
+        "sfx": {"enabled": True},
+        "music_volume": 0.25,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        cfg = _Cfg(data, root=tmp)
+        path = templates.save(cfg, "my-look", folder=folder)
+        assert path.name == "my-look.json", path
+        assert path.exists(), path
+
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["name"] == "my-look", saved
+        assert saved["layout"] == {"style": "card", "split_ratio": 0.40}, saved["layout"]
+        assert saved["captions"]["position"] == "bottom", saved
+        assert saved["hook"] == {"enabled": False}, saved
+        assert saved["sfx"] == {"enabled": True}, saved
+        assert saved["music_volume"] == 0.25, saved
+        # Only look settings are stored.
+        assert "voice" not in saved and "allowed_sources" not in saved, saved
+
+        assert templates.list_names(folder) == ["my-look"], templates.list_names(folder)
+        look = templates.load_look("my-look", folder=folder)
+        assert look["layout"]["style"] == "card", look
+
+        # The CLI actions read and write the real templates/ folder; point it
+        # at the temp dir so the checks stay offline and repeatable.
+        saved_dir = templates.look_dir
+        templates.look_dir = lambda: folder
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = runmod.cmd_template(cfg, type("A", (), {"action": "list", "name": ""})())
+            assert code == 0, code
+            assert "my-look" in out.getvalue(), out.getvalue()
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = runmod.cmd_template(
+                    cfg, type("A", (), {"action": "show", "name": "my-look"})()
+                )
+            assert code == 0, code
+            assert json.loads(out.getvalue())["music_volume"] == 0.25, out.getvalue()
+        finally:
+            templates.look_dir = saved_dir
+    return "template save/list/show writes and reads only the look settings"
+
+
+def check_look_template_clip_one_run():
+    import contextlib
+    import io
+
+    import run as runmod
+
+    from . import clip, templates
+
+    data = {
+        "layout": {"style": "plain", "split_ratio": 0.35},
+        "split_ratio": 0.45,
+        "captions": {"enabled": True, "position": "seam", "script": "roman"},
+        "hook": {"enabled": True},
+        "watermark": {"enabled": False},
+        "sfx": {"enabled": False},
+        "music_volume": 0.1,
+    }
+    captured = []
+
+    def fake_clip(source, cfg, **kwargs):
+        captured.append(
+            (
+                str(cfg("layout.style", "")),
+                cfg("hook.enabled", None),
+                cfg("captions.position", ""),
+                cfg("music_volume", None),
+            )
+        )
+        return [{"file": "out.mp4"}]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        cfg = _Cfg(data, root=tmp)
+        # The saved look deliberately differs from config: that is what proves
+        # the template is applied instead of the file.
+        (folder / "quiet.json").write_text(
+            json.dumps(
+                {
+                    "name": "quiet",
+                    "layout": {"style": "card"},
+                    "hook": {"enabled": False},
+                    "captions": {"enabled": False, "position": "bottom"},
+                    "music_volume": 0.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        saved_dir, saved_clip = templates.look_dir, clip.clip_video
+        templates.look_dir = lambda: folder
+        clip.clip_video = fake_clip
+        args = type(
+            "A",
+            (),
+            {
+                "file": str(Path(tmp) / "in.mp4"),
+                "channel": "",
+                "count": 0,
+                "min_len": 20.0,
+                "max_len": 60.0,
+                "layout": "auto",
+                "facecam": "",
+                "split_ratio": None,
+                "bottom": "",
+                "captions": "auto",
+                "keep_work": False,
+                "hook": "",
+                "style": None,
+                "no_game_check": False,
+                "lut": "",
+                "template": "quiet",
+            },
+        )()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = runmod.cmd_clip(cfg, args)
+        finally:
+            templates.look_dir, clip.clip_video = saved_dir, saved_clip
+
+        assert code == 0, code
+        assert captured == [("card", False, "bottom", 0.0)], captured
+        # config.json itself is untouched: the original cfg still sees its own values.
+        assert cfg("hook.enabled") is True, cfg("hook.enabled")
+        assert cfg("layout.style") == "plain", cfg("layout.style")
+        assert cfg("music_volume") == 0.1, cfg("music_volume")
+    return "clip --template applies the saved look for that run; config is unchanged"
+
+
+def check_look_template_ignores_other_keys():
+    import contextlib
+    import io
+
+    from . import templates
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "mixed.json").write_text(
+            json.dumps(
+                {
+                    "name": "mixed",
+                    "layout": {"style": "card"},
+                    "hook": {"enabled": True},
+                    "voice": "en-US-AndrewMultilingualNeural",
+                    "allowed_sources": {"someone": {}},
+                    "llm": {"model": "x"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            look = templates.load_look("mixed", folder=folder)
+        assert set(look) == {"layout", "hook"}, look
+        text = err.getvalue()
+        for key in ("voice", "allowed_sources", "llm"):
+            assert key in text, (key, text)
+    return "unknown template keys are dropped with a warning"
+
+
+def check_look_template_bad_names():
+    from . import templates
+
+    for bad in ("../evil", "a/b", "a\\b", "with space", "dot.name", "", "x" * 65):
+        assert not templates.valid_name(bad), bad
+        try:
+            templates.load_look(bad, folder=Path("."))
+            raise AssertionError(f"expected {bad!r} to be refused")
+        except templates.LookError as exc:
+            assert "name" in str(exc).lower(), (bad, exc)
+    for good in ("card2", "my-look", "my_look", "A1", "x"):
+        assert templates.valid_name(good), good
+
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            templates.save(_Cfg({}), "../escape", folder=Path(tmp))
+            raise AssertionError("expected a traversal save to be refused")
+        except templates.LookError as exc:
+            assert "name" in str(exc).lower(), exc
+        assert not (Path(tmp).parent / "escape.json").exists()
+    return "names are letters/numbers/dash/underscore; path characters are refused"
+
+
 def check_render_absolute_inputs():
     from . import clip
 
@@ -2300,6 +2505,208 @@ def check_rerender_style():
         assert "crop=1080:1920" in rendered[0]["chain"], rendered[0]["chain"]
         shutil.rmtree(tmp, ignore_errors=True)
     return "rerender --style reel converts an existing clip to full-screen"
+
+
+def _template_sidecar(tmp: str, stem: str = "20260101-120000-stream-clip1") -> dict:
+    """A split clip whose sidecar differs from the saved template on purpose."""
+    meta = {
+        "file": str(Path(tmp) / f"{stem}.mp4"),
+        "duration": 25.0,
+        "source": str(Path(tmp) / "source.mp4"),
+        "start": 0.0,
+        "channel": "stream-test",
+        "credit": "@stream-test",
+        "layout": "split",
+        "facecam": "0:0:320:240",
+        "split_ratio": 0.45,
+        "hook": "the sidecar hook",
+        "captions": True,
+        "style": "plain",
+        "title": "T",
+        "description": "D",
+        "source_url": "https://youtube.com/@stream-test",
+    }
+    (Path(tmp) / f"{stem}.mp4").write_bytes(b"x")
+    (Path(tmp) / "source.mp4").write_bytes(b"x")
+    (Path(tmp) / f"{stem}.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+def check_rerender_template_applies():
+    import shutil
+
+    from . import clip, rerender, templates
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "looks"
+        folder.mkdir()
+        _template_sidecar(tmp)
+        cfg = _Cfg(
+            {
+                "paths": {"out": tmp, "work": tmp},
+                "video": {"width": 1080, "height": 1920, "fps": 30},
+                "allowed_sources": {"stream-test": {"credit": "@stream-test"}},
+            },
+            root=tmp,
+        )
+        (folder / "card-look.json").write_text(
+            json.dumps(
+                {
+                    "name": "card-look",
+                    "layout": {"style": "card", "split_ratio": 0.55},
+                    "hook": {"enabled": False},
+                    "captions": {"enabled": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        saved = (templates.look_dir, clip.probe, clip.render_clip)
+        rendered = []
+        clip.probe = lambda path: {
+            "width": 1280, "height": 720, "duration": 60.0, "has_audio": True
+        }
+
+        def fake_render(**kwargs):
+            rendered.append(kwargs)
+            Path(kwargs["out"]).write_bytes(b"x")
+
+        clip.render_clip = fake_render
+        templates.look_dir = lambda: folder
+        try:
+            new = rerender.rerender(cfg, "20260101-120000-stream-clip1", template="card-look")
+        finally:
+            templates.look_dir, clip.probe, clip.render_clip = saved
+
+        # The template's look is what got rendered...
+        assert new["style"] == "card", new
+        assert new["split_ratio"] == 0.55, new
+        assert new["captions"] is False, new
+        assert new["hook"] == "", new
+        assert "crop=1080:1248" not in rendered[0]["chain"], rendered[0]["chain"][:200]
+
+        # ...but config.json and the original sidecar are untouched.
+        assert cfg("video.width") == 1080, cfg("video.width")
+        assert cfg("layout.style", None) is None, "config must not be edited by a template"
+        original = json.loads(
+            (Path(tmp) / "20260101-120000-stream-clip1.json").read_text(encoding="utf-8")
+        )
+        assert original["style"] == "plain", original
+        assert original["split_ratio"] == 0.45, original
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "rerender --template applies the saved look for that run; config is untouched"
+
+
+def check_rerender_template_flags_win():
+    import shutil
+
+    from . import clip, rerender, templates
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "looks"
+        folder.mkdir()
+        _template_sidecar(tmp)
+        cfg = _Cfg(
+            {
+                "paths": {"out": tmp, "work": tmp},
+                "video": {"width": 1080, "height": 1920, "fps": 30},
+                "allowed_sources": {"stream-test": {"credit": "@stream-test"}},
+            },
+            root=tmp,
+        )
+        (folder / "card-look.json").write_text(
+            json.dumps(
+                {
+                    "name": "card-look",
+                    "layout": {"style": "card", "split_ratio": 0.55},
+                    "hook": {"enabled": False},
+                    "captions": {"enabled": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        saved = (templates.look_dir, clip.probe, clip.render_clip)
+        rendered = []
+        clip.probe = lambda path: {
+            "width": 1280, "height": 720, "duration": 60.0, "has_audio": True
+        }
+
+        def fake_render(**kwargs):
+            rendered.append(kwargs)
+            Path(kwargs["out"]).write_bytes(b"x")
+
+        clip.render_clip = fake_render
+        templates.look_dir = lambda: folder
+        try:
+            new = rerender.rerender(
+                cfg,
+                "20260101-120000-stream-clip1",
+                template="card-look",
+                style="reel",
+                split_ratio=0.35,
+                captions_on=True,
+            )
+        finally:
+            templates.look_dir, clip.probe, clip.render_clip = saved
+
+        # Every explicit flag beat the template.
+        assert new["style"] == "reel", new
+        assert new["layout"] == "crop", new
+        assert new["split_ratio"] == 0.35, new
+        assert new["captions"] is True, new
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "explicit rerender flags win over the template"
+
+
+def check_hook_box_inside_frame():
+    from . import captions
+
+    cfg = _Cfg(
+        {
+            "video": {"width": 1080, "height": 1920},
+            "hook": {
+                "y": 170, "size": 72, "pad_x": 38, "pad_y": 24,
+                "max_width_ratio": 0.86, "max_bottom_ratio": 0.35,
+            },
+        }
+    )
+    frames = [(1080, 1920), (1080, 1280), (720, 1280), (240, 1920)]
+    texts = [
+        "WATCH THIS",
+        "THIS IS WHY BANKS HATE HIM",
+        "NOBODY TOLD ME THIS ABOUT MONEY",
+        "A" * 60,
+    ]
+    for w, h in frames:
+        for seam in (None, h * 0.35, h * 0.45, h * 0.55):
+            for card_top in (None, 61.0, 78.0, 95.0, 17.0, 0.0):
+                for text in texts:
+                    box = captions.hook_box(w, h, seam, text, 72, cfg, card_top)
+                    assert box["y"] >= captions.HOOK_EDGE_MARGIN, (w, h, seam, box)
+                    assert box["y"] + box["h"] <= h, (w, h, seam, card_top, box)
+                    assert box["x"] >= 0, (w, box)
+                    assert box["x"] + box["w"] <= w, (w, h, box)
+
+    # Card layout, default config: the blurred strip above the card is too thin
+    # for a hook box, so it sits below the phone-UI floor at the card's top edge
+    # instead of being pushed off the frame or onto the face.
+    card = captions.hook_box(1080, 1920, 864.0, "THIS IS WHY BANKS HATE HIM", 72, cfg, 78.0)
+    assert card["y"] >= captions.HOOK_MIN_TOP, card
+    assert card["y"] >= 78, card
+    assert card["y"] + card["h"] <= 864, card
+
+    # A short frame cannot honour the phone-UI floor and still fit the box:
+    # the 60px edge margin becomes the floor, and the box stays inside.
+    short = captions.hook_box(1080, 260, 130.0, "WATCH THIS", 72, cfg)
+    assert short["y"] >= captions.HOOK_EDGE_MARGIN, short
+    assert short["y"] + short["h"] <= 260, short
+
+    # When the strip is deep enough, the hook uses it (above the card).
+    roomy = captions.hook_box(1080, 1920, 864.0, "THIS IS WHY BANKS HATE HIM", 72, cfg, 600.0)
+    assert roomy["y"] + roomy["h"] <= 600, roomy
+    assert roomy["y"] >= captions.HOOK_MIN_TOP, roomy
+    return "the hook box is never outside the frame and keeps 60px from the top"
 
 
 def check_rerender_no_network():
@@ -3560,7 +3967,7 @@ def check_menu_no_game_check():
                 calls.append(list(args))
                 return subprocess.CompletedProcess(args, 0, json.dumps([]), "")
 
-            answers = iter([str(source), "stream-test", answer, ""])
+            answers = iter([str(source), "stream-test", answer, "", ""])
             saved_run, saved_input = menu.run_live, builtins.input
             menu.run_live = fake_run
             builtins.input = lambda prompt="": next(answers)
@@ -3596,6 +4003,28 @@ def check_menu_no_game_check():
     return "the menu asks about gameplay; N adds --no-game-check, default Y does not"
 
 
+def check_menu_unicode_safe():
+    import sys
+
+    import menu
+
+    env = menu._child_env()
+    assert env["PYTHONIOENCODING"] == "utf-8", env
+    assert env["PYTHONUTF8"] == "1", env
+
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict")
+    saved = sys.stdout
+    sys.stdout = stream
+    try:
+        menu._write_safe("title: Speedy Boykins \U0001f631\n")
+    finally:
+        stream.flush()
+        sys.stdout = saved
+    assert b"title: Speedy Boykins ?" in buffer.getvalue(), buffer.getvalue()
+    return "menu output survives cp1252 titles; children get PYTHONIOENCODING=utf-8"
+
+
 def check_menu_link_flow():
     import builtins
     import subprocess
@@ -3623,7 +4052,7 @@ def check_menu_link_flow():
             )
         return subprocess.CompletedProcess(args, 0, "[  0.2s] clipping\n" + clip_json, "")
 
-    answers = iter(["https://youtu.be/abc", "02:00:00", "02:05:00", "Y", ""])
+    answers = iter(["https://youtu.be/abc", "02:00:00", "02:05:00", "Y", "", ""])
     saved_run, saved_input = menu.run_live, builtins.input
     menu.run_live = fake_run
     builtins.input = lambda prompt="": next(answers)
@@ -3669,7 +4098,7 @@ def check_menu_file_path():
                 args, 0, json.dumps([{"file": str(Path(tmp) / "clip1.mp4")}]), ""
             )
 
-        answers = iter([f'  "{source}"  ', "stream-test", "Y", ""])
+        answers = iter([f'  "{source}"  ', "stream-test", "Y", "", ""])
         saved_run, saved_input = menu.run_live, builtins.input
         menu.run_live = fake_run
         builtins.input = lambda prompt="": next(answers)
@@ -3771,6 +4200,507 @@ def check_menu_loop():
     return "the menu redraws the ASCII logo and exits cleanly on 0"
 
 
+def _chat_traffic(spikes: dict | None = None, baseline: int = 20, buckets: int = 40) -> list[tuple[float, float]]:
+    """Synthetic chat: `baseline` messages per 10s bucket, overridden by bucket start."""
+    spikes = spikes or {}
+    entries: list[tuple[float, float]] = []
+    for index in range(buckets):
+        start = index * 10.0
+        count = int(spikes.get(start, baseline))
+        gap = 10.0 / max(1, count)
+        entries.extend((start + i * gap, 1.0) for i in range(count))
+    return entries
+
+
+def check_livehunt_spike_detection():
+    from . import livehunt
+
+    entries = _chat_traffic({300: 80}, baseline=20, buckets=40)
+    spikes = livehunt.detect(entries)
+    assert len(spikes) == 1, spikes
+    spike = spikes[0]
+    assert abs(spike["time_seconds"] - 305.0) <= 10.0, spike
+    assert abs(spike["rate_multiple"] - 4.0) <= 0.01, spike
+    assert spike["message_count"] == 80, spike
+    return "a 4x chat spike is detected; baseline traffic is ignored"
+
+
+def check_livehunt_spike_spacing():
+    from . import livehunt
+
+    close = livehunt.detect(_chat_traffic({300: 80, 330: 80}, buckets=45))
+    assert len(close) == 1, close
+    apart = livehunt.detect(_chat_traffic({300: 80, 390: 80}, buckets=50))
+    assert len(apart) == 2, apart
+    assert abs(apart[1]["time_seconds"] - apart[0]["time_seconds"]) >= 60.0, apart
+    return "spikes within 60s are merged; spikes 90s apart are both kept"
+
+
+def check_livehunt_not_live():
+    from . import livehunt
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp)
+        saved = livehunt._metadata
+        livehunt._metadata = lambda url, cookies="": {
+            "id": "OLDVIDEO1", "is_live": False, "live_status": "not_live", "title": "old"
+        }
+        try:
+            try:
+                livehunt.hunt(cfg, "https://youtu.be/OLDVIDEO1")
+                raise AssertionError("expected a HuntError")
+            except livehunt.HuntError as exc:
+                assert "not live" in str(exc).lower(), exc
+        finally:
+            livehunt._metadata = saved
+    return "a finished video is refused with a clear message"
+
+
+def check_livehunt_session_resume():
+    from . import livehunt
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp)
+        sid = "liveRESUME1"
+        folder = Path(tmp) / "livehunt" / sid
+        folder.mkdir(parents=True)
+        existing = [
+            {"time_seconds": 305.0, "rate_multiple": 4.0, "message_count": 80,
+             "timestamp_utc": "2026-01-01T00:00:00+00:00"},
+            {"time_seconds": 605.0, "rate_multiple": 4.0, "message_count": 80,
+             "timestamp_utc": "2026-01-01T00:00:00+00:00"},
+        ]
+        (folder / "session.json").write_text(
+            json.dumps({
+                "stream_id": sid,
+                "stream_url": "https://youtu.be/liveRESUME1",
+                "channel": "stream-test",
+                "title": "Live",
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "ended_at": None,
+                "spikes": existing,
+                "clips_made": 0,
+            }),
+            encoding="utf-8",
+        )
+        (folder / "spikes.json").write_text(json.dumps(existing), encoding="utf-8")
+
+        loaded: list[dict] = []
+
+        def fake_monitor(url, detector, root, cookies="", meta=None, stop_after=0):
+            loaded.extend(dict(spike) for spike in detector.spikes)
+            for when, weight in _chat_traffic({300: 80, 600: 80}, buckets=70):
+                detector.add(when, weight)
+            detector.flush()
+            return "ended"
+
+        saved = (livehunt._metadata, livehunt._monitor, livehunt._ask_yes)
+        livehunt._metadata = lambda url, cookies="": {
+            "id": sid, "is_live": True, "live_status": "is_live",
+            "title": "Live", "channel": "stream-test",
+        }
+        livehunt._monitor = fake_monitor
+        livehunt._ask_yes = lambda question: False
+        try:
+            result = livehunt.hunt(cfg, "https://youtu.be/liveRESUME1")
+        finally:
+            livehunt._metadata, livehunt._monitor, livehunt._ask_yes = saved
+
+        assert len(loaded) == 2, loaded
+        assert [spike["time_seconds"] for spike in result["spikes"]] == [305.0, 605.0], result["spikes"]
+        on_disk = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+        assert len(on_disk["spikes"]) == 2, on_disk
+    return "an interrupted hunt resumes from the saved session"
+
+
+class _ChatItem:
+    """A pytchat item: only the fields livehunt reads."""
+
+    def __init__(self, kind, timestamp_ms, amount=0.0, sponsor=False):
+        self.type = kind
+        self.timestamp = timestamp_ms
+        self.amountValue = amount
+        self.author = types.SimpleNamespace(isChatSponsor=sponsor)
+        self.message = "SECRET CHAT TEXT"
+
+
+class _Batch:
+    def __init__(self, items):
+        self._items = items
+
+    def sync_items(self):
+        return iter(self._items)
+
+
+def _pytchat_stub(items_by_call, calls):
+    import sys
+    import types as _types
+
+    module = _types.ModuleType("pytchat")
+
+    class Chat:
+        def __init__(self):
+            self._left = list(items_by_call)
+
+        def is_alive(self):
+            return bool(self._left)
+
+        def get(self):
+            return _Batch(self._left.pop(0) if self._left else [])
+
+        def terminate(self):
+            calls.append("terminate")
+            self._left = []
+
+    def create(video_id, **kwargs):
+        calls.append(("create", video_id))
+        return Chat()
+
+    module.create = create
+    sys.modules["pytchat"] = module
+    return module
+
+
+def check_livehunt_pytchat_monitor():
+    import sys
+
+    from . import livehunt
+
+    # Two baseline minutes, a 4x spike, then the stream ends.
+    base_start = 1_700_000_000_000
+    items = []
+    for i in range(120):
+        items.append(_ChatItem("textMessage", base_start + i * 1000))
+    for i in range(80):
+        items.append(_ChatItem("textMessage", base_start + 120_000 + i * 100))
+    items.append(_ChatItem("superChat", base_start + 121_000, amount=50.0))
+    items.append(_ChatItem("newSponsor", base_start + 121_500, sponsor=True))
+
+    calls = []
+    chunks = [items[:60], items[60:], []]
+    saved_module = sys.modules.get("pytchat")
+    _pytchat_stub(chunks, calls)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            detector = livehunt.SpikeDetector()
+            meta = {"release_timestamp": base_start / 1000.0}
+            result = livehunt._monitor(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ", detector, root, "", meta
+            )
+            assert result == "ended", result
+            assert detector.spikes, "expected a spike from the burst"
+            spike = detector.spikes[0]
+            assert abs(spike["time_seconds"] - 125.0) <= 12.0, spike
+            assert spike["rate_multiple"] >= 3.0, spike
+
+            saved = (root / "spikes.json").read_text(encoding="utf-8")
+            assert "SECRET CHAT TEXT" not in saved, saved
+    finally:
+        if saved_module is None:
+            sys.modules.pop("pytchat", None)
+        else:
+            sys.modules["pytchat"] = saved_module
+
+    assert ("create", "dQw4w9WgXcQ") in calls, calls
+    assert calls[-1] == "terminate", calls
+    return "pytchat drives the monitor: spike found, no chat text stored, chat terminated"
+
+
+def _two_bursts() -> list:
+    """Baseline chat with two separate spikes, ~90s apart."""
+    base_start = 1_700_000_000_000
+    items = []
+    for i in range(120):
+        items.append(_ChatItem("textMessage", base_start + i * 1000))
+    for i in range(40):
+        items.append(_ChatItem("textMessage", base_start + 120_000 + i * 200))
+    for i in range(60):
+        items.append(_ChatItem("textMessage", base_start + 210_000 + i * 150))
+    for i in range(40):
+        items.append(_ChatItem("textMessage", base_start + 300_000 + i * 1000))
+    return items
+
+
+def check_livehunt_stop_after():
+    import sys
+
+    from . import livehunt
+
+    items = _two_bursts()
+    base_start = 1_700_000_000_000
+    calls = []
+    saved_module = sys.modules.get("pytchat")
+    # One item per poll, so the monitor can stop between buckets.
+    _pytchat_stub([items[i : i + 1] for i in range(len(items))] + [[]], calls)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            detector = livehunt.SpikeDetector()
+            meta = {"release_timestamp": base_start / 1000.0}
+            result = livehunt._monitor(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                detector,
+                root,
+                "",
+                meta,
+                stop_after=1,
+            )
+            assert result == "stopped", result
+            assert len(detector.spikes) == 1, detector.spikes
+            # Stopping early must still persist what was found.
+            on_disk = json.loads((root / "spikes.json").read_text(encoding="utf-8"))
+            assert len(on_disk) == 1, on_disk
+            assert calls[-1] == "terminate", calls
+
+            # Default 0 means no limit: the whole stream is watched.
+            calls.clear()
+            _pytchat_stub([items[i : i + 1] for i in range(len(items))] + [[]], calls)
+            detector = livehunt.SpikeDetector()
+            result = livehunt._monitor(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ", detector, root, "", meta
+            )
+            assert result == "ended", result
+            assert len(detector.spikes) == 2, detector.spikes
+    finally:
+        if saved_module is None:
+            sys.modules.pop("pytchat", None)
+        else:
+            sys.modules["pytchat"] = saved_module
+    return "--stop-after N ends the hunt at N spikes; 0 watches to the end"
+
+
+def check_livehunt_top():
+    from . import livehunt
+
+    spikes = [
+        {"time_seconds": 30.0, "rate_multiple": 3.2, "message_count": 40},
+        {"time_seconds": 100.0, "rate_multiple": 5.5, "message_count": 70},
+        {"time_seconds": 200.0, "rate_multiple": 4.1, "message_count": 55},
+        {"time_seconds": 300.0, "rate_multiple": 4.1, "message_count": 90},
+    ]
+    # 0 means "all", in the original time order.
+    assert livehunt.top_spikes(spikes, 0) == spikes
+    assert livehunt.top_spikes(spikes) == spikes
+
+    kept = livehunt.top_spikes(spikes, 2)
+    assert [s["time_seconds"] for s in kept] == [100.0, 300.0], kept
+
+    # Equal rates break the tie on the higher message count.
+    tied = [
+        {"time_seconds": 10.0, "rate_multiple": 4.0, "message_count": 20},
+        {"time_seconds": 20.0, "rate_multiple": 4.0, "message_count": 80},
+    ]
+    assert [
+        s["time_seconds"] for s in livehunt.top_spikes(tied, 1)
+    ] == [20.0], livehunt.top_spikes(tied, 1)
+
+    # Asking for more than there are keeps everything.
+    assert livehunt.top_spikes(spikes, 99) == spikes
+    return "--top keeps the strongest N by rate, ties by message count; 0 keeps all"
+
+
+def check_livehunt_top_clips_only_selected():
+    from . import livehunt
+
+    spikes = [
+        {"time_seconds": 30.0, "rate_multiple": 3.2, "message_count": 40},
+        {"time_seconds": 100.0, "rate_multiple": 5.5, "message_count": 70},
+        {"time_seconds": 200.0, "rate_multiple": 4.1, "message_count": 55},
+    ]
+    clipped: list[list[float]] = []
+    saved = (livehunt._metadata, livehunt._monitor, livehunt._clip_all)
+    livehunt._metadata = lambda url, cookies="": {
+        "id": "liveTOP0001",
+        "is_live": True,
+        "live_status": "is_live",
+        "title": "Live",
+        "channel": "stream-test",
+    }
+
+    def fake_monitor(url, detector, root, cookies="", meta=None, stop_after=0):
+        for spike in spikes:
+            detector.spikes.append(dict(spike))
+        return "ended"
+
+    def fake_clip(cfg, url, channel, chosen, cookies=""):
+        clipped.append([float(s["time_seconds"]) for s in chosen])
+        return len(chosen)
+
+    livehunt._monitor = fake_monitor
+    livehunt._clip_all = fake_clip
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            livehunt.hunt(
+                _queue_cfg(tmp), "https://youtu.be/liveTOP0001", auto_clip=True, top=1
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            livehunt.hunt(
+                _queue_cfg(tmp), "https://youtu.be/liveTOP0001", auto_clip=True, top=0
+            )
+    finally:
+        livehunt._metadata, livehunt._monitor, livehunt._clip_all = saved
+    assert clipped[0] == [100.0], clipped
+    assert clipped[1] == [30.0, 100.0, 200.0], clipped
+    return "the clip step receives only the --top moments; 0 passes them all"
+
+
+def check_livehunt_video_id():
+    from . import livehunt
+
+    cases = {
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s": "dQw4w9WgXcQ",
+        "https://youtube.com/live/abcdefghijk": "abcdefghijk",
+        "https://www.youtube.com/live/abcdefghijk?feature=share": "abcdefghijk",
+        "https://youtu.be/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+    }
+    for url, expected in cases.items():
+        assert livehunt.video_id(url) == expected, (url, livehunt.video_id(url))
+    try:
+        livehunt.video_id("https://example.com/not-a-video")
+        raise AssertionError("expected a HuntError for an unreadable link")
+    except livehunt.HuntError as exc:
+        assert "video id" in str(exc).lower(), exc
+    return "watch, /live/, youtu.be and embed links all yield the 11-char id"
+
+
+def check_livehunt_time_offset():
+    from . import livehunt
+
+    started_at = 1_700_000_000.0
+    item = _ChatItem("textMessage", 1_700_000_125_000)
+    assert livehunt.stream_start({"release_timestamp": int(started_at)}) == started_at
+    assert livehunt.stream_start({"timestamp": int(started_at)}) == started_at
+    assert livehunt.stream_start({}) is None
+
+    # Epoch milliseconds become seconds since the stream started.
+    assert livehunt._message_seconds(item, started_at, 0.0) == 125.0
+    assert livehunt._message_seconds(
+        _ChatItem("textMessage", 1_700_000_000_000), started_at, 0.0
+    ) == 0.0
+    # A message older than the recorded start never goes negative.
+    assert livehunt._message_seconds(
+        _ChatItem("textMessage", 1_699_999_000_000), started_at, 0.0
+    ) == 0.0
+
+    # Without a start time it falls back to the monitor clock.
+    monitor = 100.0
+    saved_monotonic = livehunt.time.monotonic
+    livehunt.time.monotonic = lambda: monitor + 42.0
+    try:
+        assert livehunt._message_seconds(item, None, monitor) == 42.0
+    finally:
+        livehunt.time.monotonic = saved_monotonic
+    return "chat epochs convert to stream-relative seconds; no start time falls back"
+
+
+def check_livehunt_menu_cookies():
+    import builtins
+    import subprocess
+
+    import menu
+
+    calls = []
+
+    def fake_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    saved = (menu._cfg, menu.run_live, builtins.input, menu.show_failure)
+    menu.run_live = fake_run
+    menu.show_failure = lambda proc: None
+    answers = iter(["https://youtu.be/live1", "Y", ""])
+    builtins.input = lambda prompt="": next(answers)
+    try:
+        menu._cfg = lambda: _Cfg({"fetch": {"cookies_from_browser": "firefox"}})
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_livehunt()
+        assert calls == [
+            [
+                "livehunt",
+                "--url",
+                "https://youtu.be/live1",
+                "--auto-clip",
+                "--cookies-from-browser",
+                "firefox",
+            ]
+        ], calls
+
+        calls.clear()
+        answers = iter(["https://youtu.be/live2", "n", ""])
+        builtins.input = lambda prompt="": next(answers)
+        menu._cfg = lambda: _Cfg({"fetch": {"cookies_from_browser": ""}})
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_livehunt()
+        assert calls == [["livehunt", "--url", "https://youtu.be/live2"]], calls
+        assert not any("--cookies-from-browser" in call for call in calls), calls
+    finally:
+        menu._cfg, menu.run_live, builtins.input, menu.show_failure = saved
+    return "menu option 8 passes the configured browser and omits the flag when empty"
+
+
+def check_livehunt_menu_limits():
+    import builtins
+    import subprocess
+
+    import menu
+
+    calls = []
+
+    def fake_run(args):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    saved = (menu._cfg, menu.run_live, builtins.input, menu.show_failure)
+    menu.run_live = fake_run
+    menu.show_failure = lambda proc: None
+    menu._cfg = lambda: _Cfg({"fetch": {"cookies_from_browser": ""}})
+    try:
+        answers = iter(["https://youtu.be/live3", "Y", "5"])
+        builtins.input = lambda prompt="": next(answers)
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_livehunt()
+        assert calls == [
+            [
+                "livehunt",
+                "--url",
+                "https://youtu.be/live3",
+                "--auto-clip",
+                "--stop-after",
+                "5",
+                "--top",
+                "5",
+            ]
+        ], calls
+
+        # A blank answer means no limit, so neither flag is passed.
+        calls.clear()
+        answers = iter(["https://youtu.be/live4", "Y", ""])
+        builtins.input = lambda prompt="": next(answers)
+        with contextlib.redirect_stdout(io.StringIO()):
+            menu.action_livehunt()
+        assert calls == [
+            ["livehunt", "--url", "https://youtu.be/live4", "--auto-clip"]
+        ], calls
+    finally:
+        menu._cfg, menu.run_live, builtins.input, menu.show_failure = saved
+    return "menu option 8 asks for a moment limit and passes it as --stop-after/--top"
+
+
+def check_livehunt_menu_option():
+    import menu
+
+    assert "8" in menu._HANDLERS, sorted(menu._HANDLERS)
+    assert menu._HANDLERS["8"] is menu.action_livehunt
+    panel = menu.render_panel(False)
+    assert "Live Hunt" in panel, panel
+    keys = [key for key, _, _ in menu.MENU_ITEMS]
+    assert keys.index("8") < keys.index("0"), keys
+    return "menu option 8 launches Live Hunt"
+
+
 CHECKS: list[tuple[str, object]] = [
     ("llm model chain", check_llm_chain),
     ("llm cooldown", check_llm_cooldown),
@@ -3792,6 +4722,10 @@ CHECKS: list[tuple[str, object]] = [
     ("google sign-in hints", check_signin_error_hints),
     ("upload records sidecar", check_upload_records_sidecar),
     ("upload templates", check_upload_templates),
+    ("look template save/list/show", check_look_template_save_list_show),
+    ("look template applies for one run", check_look_template_clip_one_run),
+    ("look template ignores other keys", check_look_template_ignores_other_keys),
+    ("look template bad names", check_look_template_bad_names),
     ("clip moment picker", check_clip_starts),
     ("clip sentence snap", check_sentence_snap),
     ("clip transcription probe", check_transcribe_probe),
@@ -3835,6 +4769,9 @@ CHECKS: list[tuple[str, object]] = [
     ("rerender id lookup", check_rerender_id_lookup),
     ("rerender missing sidecar fields", check_rerender_missing_fields),
     ("rerender style template", check_rerender_style),
+    ("rerender look template", check_rerender_template_applies),
+    ("rerender flags beat template", check_rerender_template_flags_win),
+    ("hook box stays in frame", check_hook_box_inside_frame),
     ("LUT grading", check_lut_grading),
     ("trim clip sidecar", check_trim_clip),
     ("menu preview and trim", check_menu_preview_trim),
@@ -3864,9 +4801,23 @@ CHECKS: list[tuple[str, object]] = [
     ("menu logo bitmaps", check_menu_logo_bitmaps),
     ("menu plain look", check_menu_plain_look),
     ("menu link flow", check_menu_link_flow),
+    ("menu unicode safe", check_menu_unicode_safe),
     ("menu dragged file path", check_menu_file_path),
     ("menu upload templates", check_menu_upload_templates),
     ("menu loop exits on 0", check_menu_loop),
+    ("livehunt spike detection", check_livehunt_spike_detection),
+    ("livehunt spike spacing", check_livehunt_spike_spacing),
+    ("livehunt not-live refused", check_livehunt_not_live),
+    ("livehunt session resume", check_livehunt_session_resume),
+    ("livehunt pytchat monitor", check_livehunt_pytchat_monitor),
+    ("livehunt video id", check_livehunt_video_id),
+    ("livehunt time offset", check_livehunt_time_offset),
+    ("livehunt stop-after", check_livehunt_stop_after),
+    ("livehunt top", check_livehunt_top),
+    ("livehunt top clips only selected", check_livehunt_top_clips_only_selected),
+    ("livehunt menu option", check_livehunt_menu_option),
+    ("livehunt menu cookies", check_livehunt_menu_cookies),
+    ("livehunt menu limits", check_livehunt_menu_limits),
 ]
 
 

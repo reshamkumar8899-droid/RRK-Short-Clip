@@ -14,6 +14,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+# Windows pipes default to the locale code page (cp1252). Video titles can contain
+# emoji, and a failed print must never kill a download or a render.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:  # noqa: BLE001 - old/redirected streams may not support it
+        pass
+
 from pipeline import ideas as ideasmod  # noqa: E402
 from pipeline import llm, state, tts  # noqa: E402
 from pipeline.config import load_config  # noqa: E402
@@ -311,10 +319,43 @@ def cmd_selftest(cfg, args) -> int:
     return 1 if selftest.run(verbose=True) else 0
 
 
+def cmd_template(cfg, args) -> int:
+    from pipeline import templates as templatesmod
+
+    action = args.action
+    try:
+        if action == "save":
+            path = templatesmod.save(cfg, args.name)
+            log(f"saved look template: {path}")
+            return 0
+        if action == "list":
+            names = templatesmod.list_names()
+            if not names:
+                log(f"no saved templates in {templatesmod.look_dir()}")
+                return 0
+            for name in names:
+                print(name)
+            return 0
+        if action == "show":
+            look = templatesmod.load_look(args.name)
+            print(json.dumps(look, indent=2, ensure_ascii=False))
+            return 0
+    except templatesmod.LookError as exc:
+        warn(str(exc))
+        return 1
+    warn(f"unknown template action {action!r}")
+    return 1
+
+
 def cmd_clip(cfg, args) -> int:
     from pipeline import clip as clipmod
+    from pipeline import templates as templatesmod
 
     try:
+        if args.template:
+            cfg = templatesmod.apply_look(
+                cfg, templatesmod.load_look(args.template)
+            )
         results = clipmod.clip_video(
             Path(args.file),
             cfg,
@@ -333,7 +374,7 @@ def cmd_clip(cfg, args) -> int:
             require_game=False if args.no_game_check else None,
             lut=args.lut,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (templatesmod.LookError, FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
         return 1
     if not results:
@@ -351,6 +392,7 @@ def cmd_clip(cfg, args) -> int:
 
 def cmd_rerender(cfg, args) -> int:
     from pipeline import rerender as rerendermod
+    from pipeline import templates as templatesmod
 
     try:
         meta = rerendermod.rerender(
@@ -362,8 +404,9 @@ def cmd_rerender(cfg, args) -> int:
             captions_on=args.captions_on,
             style=args.style,
             lut=args.lut,
+            template=args.template,
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (templatesmod.LookError, FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
         return 1
     print(
@@ -414,6 +457,29 @@ def cmd_fetch(cfg, args) -> int:
         warn(str(exc))
         return 1
     print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_livehunt(cfg, args) -> int:
+    from pipeline import livehunt
+
+    try:
+        livehunt.hunt(
+            cfg,
+            args.url,
+            channel=args.channel,
+            threshold=args.threshold,
+            auto_clip=args.auto_clip,
+            cookies_from_browser=args.cookies_from_browser,
+            stop_after=args.stop_after,
+            top=args.top,
+        )
+    except (livehunt.HuntError, KeyboardInterrupt) as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            print()  # clean line after ^C
+        else:
+            warn(str(exc))
+            return 1
     return 0
 
 
@@ -476,6 +542,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-game-check", action="store_true",
                    help="skip the game-footage check for this run (same as moments.require_game=false)")
     p.add_argument("--lut", default="", help=".cube LUT path, or a name under assets/openshot/luts")
+    p.add_argument("--template", default="", metavar="NAME",
+                   help="saved look template from templates/ for this run only")
     p.add_argument("--keep-work", action="store_true")
 
     p = sub.add_parser("rerender", help="rebuild one clip with new framing (no LLM, no new moment search)")
@@ -491,6 +559,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--style", choices=["card", "reel", "plain"], default=None,
                    help="change the visual template (reel = full-screen game)")
     p.add_argument("--lut", default=None, help="change or add a .cube LUT (name or path)")
+    p.add_argument("--template", default="", metavar="NAME",
+                   help="saved look template from templates/ for this rerender only "
+                        "(explicit flags still win)")
 
     p = sub.add_parser("trim", help="trim a finished clip into a new file")
     p.add_argument("--file", required=True, help="clip in out/ (or any rendered mp4)")
@@ -513,6 +584,29 @@ def main(argv: list[str] | None = None) -> int:
                         "(firefox, chrome, edge or brave); overrides fetch.cookies_from_browser")
     p.add_argument("--no-live-chat", action="store_true",
                    help="don't download the chat replay of a finished live stream")
+
+    p = sub.add_parser("template", help="save, list or show look templates")
+    tsub = p.add_subparsers(dest="action", required=True)
+    tsub.add_parser("list", help="print the saved template names")
+    tp = tsub.add_parser("save", help="save the current look settings as a template")
+    tp.add_argument("name", help="template name (letters, numbers, dash, underscore)")
+    tp = tsub.add_parser("show", help="print one template's look settings")
+    tp.add_argument("name", help="template name")
+
+    p = sub.add_parser("livehunt", help="watch a live stream and clip its chat spikes")
+    p.add_argument("--url", required=True, help="the live stream link")
+    p.add_argument("--channel", default=None, help="channel name for metadata/credit")
+    p.add_argument("--threshold", type=float, default=3.0,
+                   help="spike = this many times the rolling average (default 3.0)")
+    p.add_argument("--auto-clip", action="store_true",
+                   help="skip the Y/N prompt and clip when the hunt ends")
+    p.add_argument("--stop-after", type=int, default=0, metavar="N",
+                   help="stop watching once N moments are found (default 0 = off)")
+    p.add_argument("--top", type=int, default=0, metavar="N",
+                   help="clip only the N strongest moments (default 0 = all)")
+    p.add_argument("--cookies-from-browser", default=None, metavar="NAME",
+                   help="use a signed-in browser's cookies for this run "
+                        "(firefox, chrome, edge or brave); overrides fetch.cookies_from_browser")
 
     args = parser.parse_args(argv)
 
@@ -537,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
         "rerender": cmd_rerender,
         "trim": cmd_trim,
         "fetch": cmd_fetch,
+        "livehunt": cmd_livehunt,
+        "template": cmd_template,
     }
     return handlers[args.command](cfg, args)
 

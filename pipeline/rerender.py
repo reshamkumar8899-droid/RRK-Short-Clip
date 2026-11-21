@@ -139,14 +139,28 @@ def rerender(
     captions_on: bool | None = None,
     style: str | None = None,
     lut: str | None = None,
+    template: str = "",
 ) -> dict:
-    """Rebuild one clip with new framing. Returns the new sidecar dict."""
+    """Rebuild one clip with new framing. Returns the new sidecar dict.
+
+    `template` names a saved look from `templates/`. Its settings are layered over
+    config for this rerender only; explicit flags still win over the template.
+    """
     from . import clip as clipmod
+    from . import templates as templatesmod
 
     out_dir = cfg.dir("paths.out", "out")
     sidecar, video = find_clip(cfg, out_dir, clip_id)
     meta = load_sidecar(sidecar)
     log(f"rerendering {video.name}")
+
+    # A saved look is layered over config for this run only. Later, explicit
+    # flags are applied after the template, so the flags always win.
+    look: dict = {}
+    if template:
+        look = templatesmod.load_look(template)
+        cfg = templatesmod.apply_look(cfg, look)
+        log(f"look template: {template}")
 
     source = Path(str(meta["source"])).expanduser().resolve()
     if not source.exists():
@@ -173,13 +187,19 @@ def rerender(
             f"{source.name} ({info['duration']:.1f}s)"
         )
 
-    # ---- layout: started from the sidecar, then the flags override it
+    # ---- layout: sidecar, then the template, then the explicit flags
     layout = str(meta["layout"])
     style_mode = str(meta.get("style") or "plain").strip().lower()
     if style_mode not in clipmod.STYLES:
         warn(f"unknown layout style {style_mode!r} in the sidecar - using plain")
         style_mode = "plain"
+    template_layout = look.get("layout")
+    if isinstance(template_layout, dict) and template_layout.get("style"):
+        candidate = str(template_layout["style"]).strip().lower()
+        if candidate in clipmod.STYLES:
+            style_mode = candidate
     if style is not None:
+        # The flag always beats the template.
         style_mode = clipmod.style_settings(cfg, style)
     if style_mode == "reel":
         layout = "crop"
@@ -195,7 +215,16 @@ def rerender(
     box_text = str(meta["facecam"] or "")
     if facecam is not None:
         box_text = str(facecam).strip()
-    ratio = float(meta["split_ratio"]) if split_ratio is None else float(split_ratio)
+
+    ratio = float(meta["split_ratio"])
+    if style_mode == "card" and isinstance(template_layout, dict):
+        # card reads layout.split_ratio, exactly as clip_video does.
+        if template_layout.get("split_ratio") is not None:
+            ratio = float(template_layout["split_ratio"])
+    elif look.get("split_ratio") is not None:
+        ratio = float(look["split_ratio"])
+    if split_ratio is not None:
+        ratio = float(split_ratio)
     if not 0.25 <= ratio <= 0.75:
         raise RerenderError("split_ratio must be between 0.25 and 0.75 (0.4 = 40% creator pane)")
 
@@ -219,9 +248,21 @@ def rerender(
         log(f"layout: {layout} -> split (a facecam box was given)")
         layout = "split"
 
-    # ---- captions: keep the original choice unless --captions says otherwise
-    do_captions = bool(meta["captions"]) if captions_on is None else bool(captions_on)
-    hook = "" if no_hook else str(meta["hook"] or "")
+    # ---- captions and hook: sidecar, then the template, then the flags
+    do_captions = bool(meta["captions"])
+    template_captions = look.get("captions")
+    if isinstance(template_captions, dict) and "enabled" in template_captions:
+        do_captions = bool(template_captions["enabled"])
+    if captions_on is not None:
+        do_captions = bool(captions_on)
+
+    hook_on = bool(meta.get("hook") or "")
+    template_hook = look.get("hook")
+    if isinstance(template_hook, dict) and "enabled" in template_hook:
+        hook_on = bool(template_hook["enabled"])
+    if no_hook:
+        hook_on = False
+    hook = str(meta["hook"] or "") if hook_on else ""
     credit_text = str(meta["credit"] or allowed.credit or "").strip()
     bottom_text = str(meta.get("bottom") or "")
     bottom_path = Path(bottom_text).expanduser().resolve() if bottom_text else None
@@ -296,6 +337,11 @@ def rerender(
     )
 
     subs = None
+    card_top = None
+    if card is not None and layout == "split":
+        # The sharp card is centred in the top pane; the hook uses the blurred
+        # strip above it when it fits, and sits inside the card's top otherwise.
+        card_top = float((card["cam_h"] - card["card_h"]) // 2)
     if words or hook or credit_text or wm_ass:
         subs = captions.build_ass(
             words if do_captions else [],
@@ -306,6 +352,7 @@ def rerender(
             credit=credit_text,
             duration=length,
             watermark=wm_ass,
+            card_top=card_top,
         )
 
     out = versioned_path(video, cfg)

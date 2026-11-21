@@ -49,6 +49,7 @@ MENU_ITEMS = (
     ("5", "Check that everything works", "doctor + selftest"),
     ("6", "Open the clips folder", "out/"),
     ("7", "Preview / trim a clip", "watch, cut start/end"),
+    ("8", "Live Hunt a stream", "watch live, catch spikes"),
     ("0", "Exit", "leave the menu"),
 )
 
@@ -68,6 +69,16 @@ def _reconfigure_utf8() -> bool:
             ok = False
     encoding = (getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "")
     return bool(ok and encoding == "utf8")
+
+
+def _write_safe(text: str) -> None:
+    """Write to the console even if its code page cannot encode the text."""
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        sys.stdout.write(text.encode(encoding, "replace").decode(encoding, "replace"))
+    sys.stdout.flush()
 
 
 def _enable_windows_ansi() -> bool:
@@ -405,7 +416,7 @@ def _plain(text: str, limit: int = 24) -> str:
 def show(text: str) -> None:
     text = str(text or "").rstrip()
     if text:
-        print(text)
+        _write_safe(text + "\n")
 
 
 def message_text(kind: str, rich: bool, text: str) -> str:
@@ -420,15 +431,15 @@ def message_text(kind: str, rich: bool, text: str) -> str:
 
 
 def ok(text: str) -> None:
-    print(message_text("OK", _RICH, text))
+    _write_safe(message_text("OK", _RICH, text) + "\n")
 
 
 def err(text: str) -> None:
-    print(message_text("X", _RICH, text))
+    _write_safe(message_text("X", _RICH, text) + "\n")
 
 
 def warn_msg(text: str) -> None:
-    print(message_text("!", _RICH, text))
+    _write_safe(message_text("!", _RICH, text) + "\n")
 
 
 def show_failure(proc) -> None:
@@ -469,7 +480,16 @@ def run_command(args: list[str]) -> subprocess.CompletedProcess:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=_child_env(),
     )
+
+
+def _child_env() -> dict[str, str]:
+    """Force UTF-8 in the child, even when its stdout is a cp1252 pipe."""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
 
 
 def run_live(args: list[str]) -> subprocess.CompletedProcess:
@@ -488,11 +508,12 @@ def run_live(args: list[str]) -> subprocess.CompletedProcess:
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        env=_child_env(),
     )
     chunks: list[str] = []
     if proc.stdout is not None:
         for line in proc.stdout:
-            print(line, end="", flush=True)
+            _write_safe(line)
             chunks.append(line)
     code = proc.wait()
     return subprocess.CompletedProcess(command, code, "".join(chunks), "")
@@ -516,6 +537,21 @@ def _clip_style() -> str:
     return "card" if answer == "2" else "reel"
 
 
+def look_template_names() -> list[str]:
+    from pipeline import templates
+
+    return templates.list_names()
+
+
+def _look_template() -> str:
+    """A saved look template name, or '' for the config default."""
+    names = look_template_names()
+    if names:
+        print("Saved look templates: " + ", ".join(names))
+    answer = input("Which template? (Enter = default): ").strip()
+    return answer
+
+
 # --------------------------------------------------------------------------- actions
 
 
@@ -531,6 +567,7 @@ def action_link() -> None:
         return
     gameplay = _gameplay()
     style = _clip_style()
+    template = _look_template()
 
     args = ["fetch", "--url", link]
     if start:
@@ -555,6 +592,8 @@ def action_link() -> None:
     if not gameplay:
         clip_args.append("--no-game-check")
     clip_args += ["--style", style]
+    if template:
+        clip_args += ["--template", template]
     print("Clipping... transcription and rendering can take a few minutes.")
     clipped = run_live(clip_args)
     if clipped.returncode != 0:
@@ -589,6 +628,7 @@ def action_file() -> None:
     channel = _ask("Channel (optional, Enter to skip): ")
     gameplay = _gameplay()
     style = _clip_style()
+    template = _look_template()
 
     clip_args = ["clip", "--file", path]
     if channel:
@@ -596,6 +636,8 @@ def action_file() -> None:
     if not gameplay:
         clip_args.append("--no-game-check")
     clip_args += ["--style", style]
+    if template:
+        clip_args += ["--template", template]
     print("Clipping... transcription and rendering can take a few minutes.")
     clipped = run_live(clip_args)
     if clipped.returncode != 0:
@@ -778,6 +820,27 @@ def action_open_folder() -> None:
     open_folder(_cfg().dir("paths.out", "out"))
 
 
+def action_livehunt() -> None:
+    url = _ask("Live stream link: ")
+    if not url:
+        err("No link given.")
+        return
+    auto = input("Auto-clip when done? (Y/N, default Y): ").strip().lower()
+    limit = _ask("Stop after how many moments? (Enter = no limit): ")
+    args = ["livehunt", "--url", url]
+    if auto not in ("n", "no"):
+        args.append("--auto-clip")
+    if limit.isdigit() and int(limit) > 0:
+        args += ["--stop-after", limit, "--top", limit]
+    browser = str(_cfg()("fetch.cookies_from_browser", "") or "").strip()
+    if browser:
+        args += ["--cookies-from-browser", browser]
+    print("Watching the chat; press Ctrl+C to stop and keep what was found.")
+    proc = run_live(args)
+    if proc.returncode != 0:
+        show_failure(proc)
+
+
 # ------------------------------------------------------------------------------ menu
 
 
@@ -793,6 +856,7 @@ _HANDLERS = {
     "5": action_checks,
     "6": action_open_folder,
     "7": action_preview_trim,
+    "8": action_livehunt,
 }
 
 

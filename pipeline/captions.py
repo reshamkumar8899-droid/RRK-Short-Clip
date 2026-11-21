@@ -52,6 +52,7 @@ GAP_FILL_SECONDS = 1.2  # a pause shorter than this keeps the previous line visi
 
 HOOK_MIN_TOP = 150  # the phone UI covers roughly the top 150px
 HOOK_MIN_SIZE = 44
+HOOK_EDGE_MARGIN = 60  # the hook box never comes closer than this to any edge
 
 
 def enabled(cfg) -> bool:
@@ -192,17 +193,34 @@ def seam_anchor(width: int, seam: float) -> str:
     return f"\\an5\\pos({int(width) // 2},{int(round(float(seam)))})"
 
 
-def hook_box(w: int, h: int, seam: float | None, text: str, size: int, cfg) -> dict:
-    """Where the hook box goes: under the phone UI, above the face.
+def hook_box(
+    w: int,
+    h: int,
+    seam: float | None,
+    text: str,
+    size: int,
+    cfg,
+    card_top: float | None = None,
+) -> dict:
+    """Where the hook box goes: under the phone UI, above the face, inside the frame.
 
     The top pane is the facecam, so the hook may only use the band above
     `hook.max_bottom_ratio` (35%) of it - that is the hair/background strip above
     the eye-line. The box is also kept fully inside the frame horizontally.
+
+    In the card layout `card_top` is the y where the sharp card starts. The strip
+    above it is blurred background, so the hook prefers that strip; when it is too
+    shallow for a readable box the hook sits just inside the card's top instead
+    of being pushed off the frame or down onto the face.
+
+    The returned box is always fully inside the frame and at least
+    `HOOK_EDGE_MARGIN` from the top edge.
     """
     pad_x = int(cfg("hook.pad_x", 38))
     pad_y = int(cfg("hook.pad_y", 24))
     avail = int(w * float(cfg("hook.max_width_ratio", 0.86)))
-    top = max(HOOK_MIN_TOP, int(cfg("hook.y", 170)))
+    floor = HOOK_EDGE_MARGIN
+    top = max(floor, HOOK_MIN_TOP, int(cfg("hook.y", 170)))
     pane = float(seam) if seam else h * 0.5
     limit = int(round(pane * float(cfg("hook.max_bottom_ratio", 0.35))))
 
@@ -211,16 +229,42 @@ def hook_box(w: int, h: int, seam: float | None, text: str, size: int, cfg) -> d
     while top + box_h > limit and text_size > HOOK_MIN_SIZE:
         text_size -= 2
         box_h = int(text_size * 1.30) + 2 * pad_y
-    if top + box_h > limit:
+
+    def width_for(candidate: int) -> int:
+        # A narrow frame must win over the 220px comfort floor, or the box
+        # would hang off the edge; the frame minus both margins is the true cap.
+        comfortable = max(220, int(_est_width(text, candidate) * 1.06) + 2 * pad_x)
+        return max(1, min(w - 2 * HOOK_EDGE_MARGIN, avail + 2 * pad_x, comfortable))
+
+    box_w = width_for(text_size)
+
+    if card_top is not None and seam:
+        # The blurred band above the card is the ideal shelf for the hook.
+        band_top = max(HOOK_MIN_TOP, int(round(card_top)) - box_h)
+        if band_top >= HOOK_MIN_TOP and band_top + box_h <= card_top:
+            top = band_top
+        else:
+            # No room above the card: sit inside its top edge, clear of the
+            # frame margin, and let the eye-line limit keep it off the face.
+            top = max(HOOK_MIN_TOP, min(int(round(card_top)), limit - box_h))
+            while top + box_h > limit and text_size > HOOK_MIN_SIZE:
+                text_size -= 2
+                box_h = int(text_size * 1.30) + 2 * pad_y
+                box_w = width_for(text_size)
+    elif top + box_h > limit:
         top = max(HOOK_MIN_TOP, limit - box_h)
 
-    box_w = min(w - 80, int(_est_width(text, text_size) * 1.06) + 2 * pad_x)
-    box_w = max(220, box_w)
+    # Last word on containment: the phone-UI floor when there is room, the 60px
+    # edge margin when the frame is short, and never past the bottom edge.
+    top = max(floor, top)
+    if top + box_h > h:
+        top = max(floor, h - box_h)
+    box_w = max(1, min(box_w, w - 2 * HOOK_EDGE_MARGIN))
     return {
         "size": text_size,
         "w": box_w,
         "h": box_h,
-        "x": (w - box_w) // 2,
+        "x": max(HOOK_EDGE_MARGIN, (w - box_w) // 2),
         "y": top,
         "text_y": top + box_h // 2,
     }
@@ -252,6 +296,7 @@ def build_ass(
     credit: str = "",
     duration: float | None = None,
     watermark: dict | None = None,
+    card_top: float | None = None,
 ) -> Path | None:
     """Write karaoke .ass plus the hook, credit and watermark. `seam` is the pane boundary y."""
     words = words or []
@@ -300,7 +345,7 @@ def build_ass(
 
     # ---- hook: 5 words in a rounded box, first `hook.seconds` only
     if hook:
-        box = hook_box(w, h, seam, hook, int(cfg("hook.size", 72)), cfg)
+        box = hook_box(w, h, seam, hook, int(cfg("hook.size", 72)), cfg, card_top)
         radius = int(cfg("hook.radius", 26))
         colour = cfg("hook.box_color", "&H000000")
         alpha = cfg("hook.box_alpha", "&H50")
