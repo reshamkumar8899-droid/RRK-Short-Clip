@@ -661,4 +661,6 @@ audio mixing, ComfyUI noise/scene/background tools) are not part of this pipelin
 - there is a per-account posting limit, roughly 25 API-published posts per 24 hours.
 
 For TikTok, `publishers/base.py` is the seam, and Postiz (what the reel uses) is an option if you
+
+Huss
 would rather run a scheduler than talk to each API yourself.
