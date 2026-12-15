@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import captions, render, script as scriptmod, state, tts, upload_guards, visuals
@@ -23,7 +23,7 @@ def make(
     keep_work: bool = False,
     force_upload: bool = False,
 ) -> dict:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = f"{stamp}-{slugify(topic, 40)}"
     work = cfg.dir("paths.work", "work") / slug
     out_dir = cfg.dir("paths.out", "out")
@@ -122,7 +122,7 @@ def make(
         hook=False,
     )
 
-    subs = captions.build_ass(all_words, work / "subs.ass", cfg, watermark=wm_ass)
+    subs = captions.build_ass(all_words, work / "subs.ass", cfg, watermark=wm_ass, duration=offset)
     music = render.pick_music(cfg)
     log(f"music: {music.name if music else 'none'}")
 

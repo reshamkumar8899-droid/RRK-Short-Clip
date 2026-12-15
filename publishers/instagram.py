@@ -1,48 +1,90 @@
-"""Instagram Reels publisher - deliberately not implemented yet.
+"""Publish a local Reel through a Facebook Page linked to Instagram."""
+import json
+import re
+import time
+from pathlib import Path
 
-Reels cannot be published the way YouTube Shorts can. It needs a **Business or
-Creator** account (a personal account cannot publish through the API at all), the
-account must be linked to a **Facebook Page**, and the app must pass **App Review
-for `instagram_content_publish`**. Then publishing is a two-step container flow,
-not one upload call:
+import requests
 
-    1. POST /{ig-user-id}/media          with media_type=REELS + video_url
-    2. POST /{ig-user-id}/media_publish  with creation_id from step 1
-
-Two consequences are worth knowing before building it:
-
-- the video must be reachable over **public HTTPS** (Instagram pulls it, this
-  pipeline only has a local file), so a host is needed - an S3/Drive link, not
-  localhost;
-- there is a per-account posting limit (roughly 25 API-published posts per 24h).
-
-This class exists so the interface is already in place. `get_publisher("instagram")`
-returns it, and `publish` fails with the message below instead of pretending.
-"""
-
-from __future__ import annotations
-
+from pipeline import state, upload_guards
 from .base import PublishResult, Publisher
 
-NOT_IMPLEMENTED = (
-    "Instagram Reels publishing is not implemented yet.\n"
-    "It needs a Business or Creator account linked to a Facebook Page, App Review for "
-    "`instagram_content_publish`, and the video hosted at a public HTTPS URL (Instagram "
-    "fetches it; this pipeline only has a local file).\n"
-    "See the 'Later: Instagram / TikTok' section of the README."
-)
+GRAPH = "https://graph.facebook.com/v27.0"
+
+
+def graph(method, resource, token, **kwargs):
+    response = requests.request(method, f"{GRAPH}/{resource}", headers={"Authorization": f"Bearer {token}"},
+                                timeout=45, **kwargs)
+    if not response.ok:
+        error = response.json().get("error", {})
+        raise RuntimeError(f"Meta rejected the request (code {error.get('code', response.status_code)}). Check the Page token and publishing permissions.")
+    return response.json()
+
+
+def identify(token):
+    page = graph("GET", "me", token, params={"fields": "instagram_business_account{id,username}"})
+    account = page.get("instagram_business_account") or {}
+    if not account.get("id") or not account.get("username"):
+        raise ValueError("Use a Facebook Page access token for a Page linked to an Instagram Business or Creator account.")
+    graph("GET", f"{account['id']}/content_publishing_limit", token, params={"fields": "quota_usage"})
+    return {"id": str(account["id"]), "name": "@" + account["username"], "token": token}
+
+
+def connection(cfg):
+    path = cfg.file("studio.instagram_account", "secrets/studio-instagram.json")
+    if not path.exists():
+        raise RuntimeError("Connect an Instagram Business or Creator account in the Studio first.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def send_reel(account, meta, before_publish=lambda: None):
+    token, identity = account["token"], account["id"]
+    path = Path(meta["file"])
+    tags = ["#" + re.sub(r"[^\w]", "", str(tag)) for tag in meta.get("tags", [])]
+    caption = "\n\n".join(filter(None, (meta.get("title"), meta.get("description"), " ".join(t for t in tags if len(t) > 1))))
+    data = {"media_type": "REELS", "upload_type": "resumable", "caption": caption[:2200],
+            "thumb_offset": int(1000 * float(meta.get("cover_seconds") or 0))}
+    container = graph("POST", f"{identity}/media", token, data=data)["id"]
+    if not str(container).isdigit():
+        raise RuntimeError("Meta returned an invalid container ID.")
+    with path.open("rb") as stream:
+        uploaded = requests.post(f"https://rupload.facebook.com/ig-api-upload/v27.0/{container}",
+                                 headers={"Authorization": f"OAuth {token}", "offset": "0",
+                                          "file_size": str(path.stat().st_size), "Content-Type": "application/octet-stream"},
+                                 data=stream, timeout=(20, 300), allow_redirects=False)
+    if not uploaded.ok or not uploaded.json().get("success"):
+        raise RuntimeError("Meta could not accept the video file.")
+    for _ in range(60):
+        status = graph("GET", container, token, params={"fields": "status_code"})["status_code"]
+        if status == "FINISHED":
+            break
+        if status in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram video processing ended with {status}.")
+        time.sleep(5)
+    else:
+        raise RuntimeError("Instagram did not finish processing in five minutes. The Reel has not been published.")
+    before_publish()
+    media_id = graph("POST", f"{identity}/media_publish", token, data={"creation_id": container})["id"]
+    try:
+        url = graph("GET", media_id, token, params={"fields": "permalink"}).get("permalink", "")
+    except Exception:
+        url = ""
+    return PublishResult(platform="instagram", video_id=media_id, url=url, privacy="public", detail="Reel published")
 
 
 class InstagramPublisher(Publisher):
     name = "instagram"
 
-    def _publish(self, clip: dict, privacy: str | None) -> PublishResult:
-        raise RuntimeError(NOT_IMPLEMENTED)
+    def _dry_run(self, clip, privacy):
+        account = connection(self.cfg)
+        return PublishResult(platform=self.name, dry_run=True, detail=f"Ready to publish a Reel to {account['name']}")
 
-    def _dry_run(self, clip: dict, privacy: str | None) -> PublishResult:
-        # A dry run is useful precisely because the real call is not available yet.
-        return PublishResult(
-            platform=self.name,
-            dry_run=True,
-            detail="dry run: instagram is not implemented, so nothing would be sent",
-        )
+    def _publish(self, clip, privacy):
+        if privacy != "public":
+            raise ValueError("Select public visibility to publish an Instagram Reel.")
+        blockers = upload_guards.blockers_for(clip)
+        if blockers:
+            raise RuntimeError("; ".join(blockers))
+        result = send_reel(connection(self.cfg), clip)
+        state.record_upload(self.name, result.video_id, result.url, result.privacy)
+        return result

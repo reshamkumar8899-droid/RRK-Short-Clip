@@ -2283,7 +2283,7 @@ def check_trim_clip():
         data = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
         assert data["duration"] == 10.0, data
         assert data["start"] == 15.0, data
-        assert data["trimmed_from"] == str(clip), data
+        assert Path(data["trimmed_from"]).resolve() == clip.resolve(), data
         args = calls[0]
         assert args[args.index("-ss") + 1] == "5.000", args
         assert args[args.index("-t") + 1] == "10.000", args
@@ -2945,20 +2945,52 @@ def check_publish_mocked_api():
     return "the YouTube call is mocked and made once; a dry run never calls it"
 
 
-def check_instagram_stub():
-    from publishers import get_publisher
-    from publishers.instagram import NOT_IMPLEMENTED
+def check_instagram_reel():
+    from unittest.mock import Mock, patch
+    from publishers import instagram
 
-    cfg = _Cfg({"publish": {"instagram": {"daily_limit": 25}}})
-    publisher = get_publisher(cfg, "instagram")
-    try:
-        publisher._publish({"file": __file__}, None)
-        raise AssertionError("expected NotImplemented-style refusal")
-    except RuntimeError as exc:
-        assert "not implemented" in str(exc), exc
-        assert "Business or Creator" in str(exc), exc
-        assert NOT_IMPLEMENTED.splitlines()[0] in str(exc), exc
-    return "instagram refuses clearly and says what Reels needs"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "clip.mp4"
+        path.write_bytes(b"synthetic media")
+        account = {"id": "101", "name": "@test", "token": "synthetic"}
+        responses = [{"id": "123"}, {"status_code": "FINISHED"}, {"id": "456"}, {"permalink": "https://example.test/reel"}]
+        upload_response = Mock(ok=True)
+        upload_response.json.return_value = {"success": True}
+        reserve = Mock()
+        with patch.object(instagram, "graph", side_effect=responses) as graph, patch.object(instagram.requests, "post", return_value=upload_response) as transfer:
+            result = instagram.send_reel(account, {"file": str(path), "title": "Test"}, reserve)
+        assert result.video_id == "456" and result.url.endswith("/reel")
+        assert graph.call_args_list[2].args[1] == "101/media_publish"
+        assert transfer.call_args.kwargs["headers"]["file_size"] == str(path.stat().st_size)
+        reserve.assert_called_once()
+    return "local file uploaded, processed and published with the returned container ID"
+
+
+def check_studio_publication():
+    from unittest.mock import patch
+    from . import studio_publish as studio
+    from publishers.base import PublishResult
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _Cfg({}, Path(tmp))
+        cfg.dir("paths.work", "work").mkdir()
+        for platform in ("youtube", "instagram"):
+            studio.save_account(studio.account_path(cfg, platform), {"id": "test", "name": "test"})
+        path = Path(tmp) / "clip.mp4"
+        path.write_bytes(b"media")
+        path.with_suffix(".json").write_text("{}", encoding="utf-8")
+        body = {"account_id": "test", "file": str(path), "title": "Title", "description": "Desc",
+                "tags": ["test"], "privacy": "private", "cover_seconds": 1.2}
+        def reel(account, meta, reserve):
+            reserve()
+            return PublishResult(platform="instagram", video_id="ig", url="https://example.test/ig", privacy="public")
+        with patch.object(studio, "youtube_credentials", return_value=object()), patch.object(studio.upload, "upload", return_value="yt") as yt, patch.object(studio.instagram, "send_reel", side_effect=reel) as ig, patch.object(studio.state, "record_upload"), patch("googleapiclient.discovery.build"), patch.object(studio, "apply_cover", return_value="Cover applied."), patch("publishers.base.Publisher.quota_ok", return_value=(True, "ok")):
+            for platform in ("youtube", "instagram"):
+                result = studio.publish(cfg, platform, body)
+                assert studio.publish(cfg, platform, body) == result
+                assert studio.publish(cfg, platform, body, "status")["receipt"] == result
+            assert yt.call_count == ig.call_count == 1
+    return "both destinations return a durable receipt and retries do not repost"
 
 
 def check_fetch_url_mismatch():
@@ -4778,7 +4810,8 @@ CHECKS: list[tuple[str, object]] = [
     ("rerender makes no network call", check_rerender_no_network),
     ("publish quota guard", check_publish_quota_guard),
     ("publish youtube api is mocked", check_publish_mocked_api),
-    ("publish instagram stub", check_instagram_stub),
+    ("publish instagram reel", check_instagram_reel),
+    ("studio publication receipts", check_studio_publication),
     ("fetch url/channel mismatch", check_fetch_url_mismatch),
     ("fetch link-only derives channel", check_fetch_link_only),
     ("fetch live stream + length cap", check_fetch_live_and_length),

@@ -84,6 +84,8 @@ LOOK_KEYS = (
     "layout",
     "split_ratio",
     "captions",
+    "caption",
+    "words_per_caption",
     "hook",
     "watermark",
     "bottom",
@@ -129,6 +131,8 @@ def snapshot(cfg) -> dict:
                 "style": str(cfg("layout.style", "card") or "card"),
                 "split_ratio": cfg("layout.split_ratio", 0.35),
             }
+        elif key in ("caption", "words_per_caption") and value is None:
+            continue
         elif key == "hook":
             data["hook"] = {"enabled": bool(cfg("hook.enabled", True))}
         elif key == "sfx":

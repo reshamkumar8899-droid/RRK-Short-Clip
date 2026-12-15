@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "shadcn": {
+      "transport": "stdio",
+      "enabled": true,
+      "command": "npx",
+      "args": [
+        "shadcn@latest",
+        "mcp"
+      ]
+    },
+    "motionsites": {
+      "transport": "http",
+      "enabled": true,
+      "url": "https://motionsites.ai/api/mcp"
+    }
+  }
+}

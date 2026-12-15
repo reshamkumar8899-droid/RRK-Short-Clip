@@ -1,0 +1,24 @@
+{
+  "name": "interview-clean",
+  "layout": {
+    "style": "plain",
+    "split_ratio": 0.48
+  },
+  "split_ratio": 0.48,
+  "captions": {
+    "enabled": true,
+    "position": "bottom",
+    "script": "original",
+    "fill_gaps": true
+  },
+  "caption": {
+    "size": 72,
+    "spoken_color": "&H00D5E294",
+    "outline": 6,
+    "margin_v": 330
+  },
+  "words_per_caption": 6,
+  "hook": {
+    "enabled": false
+  }
+}

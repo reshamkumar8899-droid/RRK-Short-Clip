@@ -470,6 +470,7 @@ def fetch(
     end: str | None = None,
     cookies_from_browser: str | None = None,
     download_chat: bool | None = None,
+    metadata: dict | None = None,
 ) -> dict:
     """Download one video. Returns a dict describing what was saved."""
     from . import clip as clipmod
@@ -491,7 +492,7 @@ def fetch(
 
     # Metadata first, so a wrong link costs nothing. When no --channel was given,
     # trust the video's own uploader and use that for the credit/clip step.
-    meta = _dump_metadata(url, cookies_from_browser=cookies)
+    meta = metadata if metadata is not None else _dump_metadata(url, cookies_from_browser=cookies)
     channel = declared_channel or str(
         meta.get("channel") or meta.get("uploader") or meta.get("uploader_id") or "unknown"
     ).strip()

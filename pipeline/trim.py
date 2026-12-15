@@ -8,7 +8,7 @@ re-running the source, transcription or the LLM.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .util import ffmpeg, ffprobe_duration
@@ -89,13 +89,16 @@ def trim_clip(path: Path, start: str = "0", end: str = "") -> Path:
                 meta = data
         except ValueError:
             meta = {}
+    if meta.get("caption_words"):
+        from .clip import slice_words
+        meta["caption_words"] = slice_words(meta["caption_words"], begin, length)
     meta["file"] = str(out)
     meta["duration"] = round(length, 3)
     if isinstance(meta.get("start"), (int, float)):
         meta["start"] = round(float(meta["start"]) + begin, 3)
         meta["end"] = round(float(meta["start"]) + length, 3)
     meta["trimmed_from"] = str(path)
-    meta["trimmed_at"] = datetime.now().isoformat(timespec="seconds")
+    meta["trimmed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     out.with_suffix(".json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
     )

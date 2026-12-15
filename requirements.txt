@@ -4,11 +4,11 @@ google-api-python-client>=2.140.0
 google-auth-oauthlib>=1.2.0
 google-auth-httplib2>=0.2.0
 
-# optional, only for captions on clipped videos (run.py clip):
-# faster-whisper>=1.0.0
+# Speech recognition for Studio captions
+faster-whisper>=1.0.0
 
-# optional, only for run.py fetch (downloading from a link):
-# yt-dlp>=2026.8.0
+# YouTube link ingestion for Studio batches
+yt-dlp>=2026.8.0
 
 # optional, only for run.py livehunt (live chat monitoring):
 # pytchat>=0.5.5

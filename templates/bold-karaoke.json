@@ -1,0 +1,24 @@
+{
+  "name": "bold-karaoke",
+  "layout": {
+    "style": "reel",
+    "split_ratio": 0.35
+  },
+  "split_ratio": 0.35,
+  "captions": {
+    "enabled": true,
+    "position": "bottom",
+    "script": "roman",
+    "fill_gaps": true
+  },
+  "caption": {
+    "size": 98,
+    "spoken_color": "&H00AFE2F9",
+    "outline": 6,
+    "margin_v": 330
+  },
+  "words_per_caption": 2,
+  "hook": {
+    "enabled": true
+  }
+}

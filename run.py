@@ -8,7 +8,7 @@ import importlib.util
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -300,7 +300,7 @@ def cmd_upload(cfg, args) -> int:
     meta["video_id"] = result.video_id
     meta["url"] = result.url
     meta["privacy"] = result.privacy
-    meta["uploaded_at"] = datetime.now().isoformat(timespec="seconds")
+    meta["uploaded_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     sidecar.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     print(result.url or result.detail)
     print(f"studio: https://studio.youtube.com/video/{result.video_id}/edit")
@@ -310,6 +310,22 @@ def cmd_upload(cfg, args) -> int:
 def cmd_voices(cfg, args) -> int:
     for name, gender in tts.list_voices(args.filter):
         print(f"{name:45s} {gender}")
+    return 0
+
+
+def cmd_monetize(cfg, args) -> int:
+    from pipeline.monetize import all_platforms, search
+
+    platforms = search(args.filter) if args.filter else all_platforms()
+    if not platforms:
+        print("no platforms match that filter")
+        return 0
+    for p in platforms:
+        print(f"[{p.category}] {p.name}")
+        print(f"  {p.summary}")
+        print(f"  How to earn: {p.how_to_earn}")
+        print(f"  {p.url}")
+        print()
     return 0
 
 
@@ -369,6 +385,7 @@ def cmd_clip(cfg, args) -> int:
             bottom=args.bottom,
             do_captions=False if args.captions == "off" else None,
             keep_work=args.keep_work,
+            source_url=getattr(args, "source_url", ""),
             forced_hook=args.hook,
             style=args.style,
             require_game=False if args.no_game_check else None,
@@ -526,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("clip", help="cut vertical shorts out of one long video")
     p.add_argument("--file", required=True, help="source video you own or may use")
     p.add_argument("--channel", default="", help="streamer name (optional metadata/credit)")
+    p.add_argument("--source-url", default="", help="source page URL written into the description")
     p.add_argument("--count", type=int, default=0, help="how many clips (default: clips_per_video in config.json)")
     p.add_argument("--min-len", type=float, default=20.0, help="shortest clip in seconds")
     p.add_argument("--max-len", type=float, default=60.0, help="longest clip in seconds")
@@ -593,6 +611,9 @@ def main(argv: list[str] | None = None) -> int:
     tp = tsub.add_parser("show", help="print one template's look settings")
     tp.add_argument("name", help="template name")
 
+    p = sub.add_parser("monetize", help="list platforms that pay for short-form clips")
+    p.add_argument("--filter", default="", help="filter by name, category or tag")
+
     p = sub.add_parser("livehunt", help="watch a live stream and clip its chat spikes")
     p.add_argument("--url", required=True, help="the live stream link")
     p.add_argument("--channel", default=None, help="channel name for metadata/credit")
@@ -633,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
         "fetch": cmd_fetch,
         "livehunt": cmd_livehunt,
         "template": cmd_template,
+        "monetize": cmd_monetize,
     }
     return handlers[args.command](cfg, args)
 

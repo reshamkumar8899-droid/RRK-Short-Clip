@@ -288,7 +288,9 @@ def mux(
         if not subs:
             raise
         warn(f"caption burn failed ({exc}); rendering without captions")
-        video_chain = "[0:v]null[v]"
+        no_ass = [p for p in video_parts if "ass=" not in p]
+        no_ass.append(f"{video_label}null[v]")
+        video_chain = ";".join(no_ass)
         args[args.index("-filter_complex") + 1] = f"{video_chain};{audio_chain}"
         ffmpeg(args, cwd=workdir)
 

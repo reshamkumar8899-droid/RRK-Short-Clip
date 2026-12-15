@@ -373,7 +373,7 @@ def build_ass(
     # ---- credit: small, whole clip, above the bottom 300px UI
     if credit:
         text = credit if str(credit).lower().startswith("credit") else f"credit {credit}"
-        end = float(duration) if duration else (max(w["end"] for w in words) + 1.0)
+        end = float(duration) if duration else (max((w["end"] for w in words), default=5.0) + 1.0)
         y = h - int(cfg("credit.margin_v", 320))
         styles.append(
             CREDIT_STYLE.format(
@@ -408,7 +408,7 @@ def build_ass(
             spot = watermarkmod.place(w, h, bw, bh, str(watermark.get("position", "top-right")), bands)
             if spot.w:
                 styles.append(WATERMARK_STYLE.format(font=_font_for(cfg, text)))
-                end = float(duration) if duration else (max(word["end"] for word in words) + 1.0)
+                end = float(duration) if duration else (max((word["end"] for word in words), default=5.0) + 1.0)
                 opacity = float(watermark.get("opacity", 0.6))
                 cx, cy = spot.x + spot.w // 2, spot.y + spot.h // 2
                 events.append(
@@ -424,13 +424,15 @@ def build_ass(
         start = group[0]["start"]
         wrapped, line_size = _wrap_caption(group, size, avail)
         piece_lines: list[str] = []
+        word_index = 0
         for line in wrapped:
             pieces = []
-            for index, word in enumerate(line):
+            for word in line:
                 # \kf only advances while it is counting, so the silent gap before
                 # the next word has to live inside the current word's timing.
-                if index + 1 < len(line):
-                    span = line[index + 1]["start"] - word["start"]
+                word_index += 1
+                if word_index < len(group):
+                    span = group[word_index]["start"] - word["start"]
                 else:
                     span = word["end"] - word["start"]
                 centis = max(3, int(round(span * 100)))
@@ -448,6 +450,12 @@ def build_ass(
             # A short pause should hold the previous line, not blank the screen.
             if 0.0 <= next_start - group[-1]["end"] < GAP_FILL_SECONDS:
                 end = next_start
+        if group_index + 1 < len(groups):
+            end = min(end, groups[group_index + 1][0]["start"])
+        if duration:
+            end = min(end, duration)
+        if end <= start:
+            continue
         fit = "" if line_size == size else f"\\fs{line_size}"
         body = "\\N".join(piece_lines[:MAX_LINES])
         events.append(

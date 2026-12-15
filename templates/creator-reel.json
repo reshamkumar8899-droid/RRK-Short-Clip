@@ -1,0 +1,24 @@
+{
+  "name": "creator-reel",
+  "layout": {
+    "style": "reel",
+    "split_ratio": 0.35
+  },
+  "split_ratio": 0.35,
+  "captions": {
+    "enabled": true,
+    "position": "bottom",
+    "script": "original",
+    "fill_gaps": true
+  },
+  "caption": {
+    "size": 82,
+    "spoken_color": "&H00F7A6CB",
+    "outline": 6,
+    "margin_v": 330
+  },
+  "words_per_caption": 4,
+  "hook": {
+    "enabled": true
+  }
+}

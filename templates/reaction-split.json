@@ -1,0 +1,24 @@
+{
+  "name": "reaction-split",
+  "layout": {
+    "style": "card",
+    "split_ratio": 0.38
+  },
+  "split_ratio": 0.38,
+  "captions": {
+    "enabled": true,
+    "position": "seam",
+    "script": "roman",
+    "fill_gaps": true
+  },
+  "caption": {
+    "size": 85,
+    "spoken_color": "&H0087B3FA",
+    "outline": 6,
+    "margin_v": 330
+  },
+  "words_per_caption": 3,
+  "hook": {
+    "enabled": true
+  }
+}

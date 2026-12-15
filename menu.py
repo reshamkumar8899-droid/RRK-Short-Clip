@@ -50,6 +50,7 @@ MENU_ITEMS = (
     ("6", "Open the clips folder", "out/"),
     ("7", "Preview / trim a clip", "watch, cut start/end"),
     ("8", "Live Hunt a stream", "watch live, catch spikes"),
+    ("9", "Earn with clips", "monetize on Vyro & more"),
     ("0", "Exit", "leave the menu"),
 )
 
@@ -820,6 +821,62 @@ def action_open_folder() -> None:
     open_folder(_cfg().dir("paths.out", "out"))
 
 
+def action_monetize() -> None:
+    from pipeline.monetize import CATEGORIES, all_platforms, by_category, open_platform
+
+    platforms = all_platforms()
+    print()
+    if _RICH:
+        _write_safe(
+            f"{_rgb(255, 200, 50)}$${RESET} "
+            f"\x1b[1;97mEarn Money With Your Clips{RESET}\n"
+        )
+    else:
+        print("$$ Earn Money With Your Clips")
+    print(f"  {len(platforms)} platforms that pay for short-form content:\n")
+
+    grouped: dict[str, list] = {}
+    for cat in CATEGORIES:
+        grouped[cat] = by_category(cat)
+
+    index = 0
+    lookup: list = []
+    for cat, items in grouped.items():
+        if _RICH:
+            _write_safe(f"  {_rgb(*gradient_color(index / max(1, len(platforms))))}--- {cat} ---{RESET}\n")
+        else:
+            print(f"  --- {cat} ---")
+        for p in items:
+            index += 1
+            lookup.append(p)
+            if _RICH:
+                _write_safe(
+                    f"    {_rgb(43, 134, 255)}[{index}]{RESET} "
+                    f"\x1b[1;97m{p.name}{RESET}\n"
+                    f"        {p.summary}\n"
+                    f"        \x1b[38;2;150;150;165m{p.how_to_earn}{RESET}\n"
+                )
+            else:
+                print(f"    [{index}] {p.name}")
+                print(f"        {p.summary}")
+                print(f"        {p.how_to_earn}")
+        print()
+
+    choice = _ask(f"Open a platform in your browser? [1-{len(lookup)}, Enter = back]: ")
+    if not choice:
+        return
+    try:
+        number = int(choice)
+        if not 1 <= number <= len(lookup):
+            raise ValueError
+        picked = lookup[number - 1]
+    except (ValueError, IndexError):
+        err("Pick a number from the list.")
+        return
+    ok(f"Opening {picked.name} ({picked.url}) ...")
+    open_platform(picked)
+
+
 def action_livehunt() -> None:
     url = _ask("Live stream link: ")
     if not url:
@@ -857,6 +914,7 @@ _HANDLERS = {
     "6": action_open_folder,
     "7": action_preview_trim,
     "8": action_livehunt,
+    "9": action_monetize,
 }
 
 

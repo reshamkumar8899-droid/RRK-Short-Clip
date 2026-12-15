@@ -18,3 +18,9 @@ myvideo.mp4
 secrets/
 *.rar
 config.local.backup.json
+
+# Web backend runtime files
+backend/*.db
+backend/uploads/
+backend/models/
+*.tsbuildinfo

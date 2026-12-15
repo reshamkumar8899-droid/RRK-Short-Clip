@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import captions, sources
@@ -157,6 +157,8 @@ def rerender(
     # A saved look is layered over config for this run only. Later, explicit
     # flags are applied after the template, so the flags always win.
     look: dict = {}
+    if not template and meta.get("look_template") in templatesmod.list_names():
+        template = meta["look_template"]
     if template:
         look = templatesmod.load_look(template)
         cfg = templatesmod.apply_look(cfg, look)
@@ -236,16 +238,19 @@ def rerender(
                 f"facecam box '{box_text}' is not usable for a "
                 f"{info['width']}x{info['height']} source - it must be x:y:w:h inside the frame"
             )
-        box = clipmod.expand_box(box, info["width"], info["height"], float(cfg("facecam_margin", 0.10)))
+        # Saved and manually picked rectangles already use source-pixel coordinates.
 
+    if facecam == "" and layout == "split":
+        layout = "crop"
     if layout == "split" and box is None:
         raise RerenderError(
             f"{sidecar.name} says layout=split but records no facecam box. "
             "Pass --facecam x:y:w:h, or rerender with a layout that needs no box."
         )
-    if layout != "split" and box is not None and facecam is not None and style_mode != "reel":
-        # A box only means something for a split, so honour the flag by switching.
-        log(f"layout: {layout} -> split (a facecam box was given)")
+    if layout != "split" and box is not None and style_mode != "reel" and (facecam is not None or style_mode == "card"):
+        # A box only means something for a split, so honour it by switching. This
+        # also covers a saved box: re-cutting a reel clip to card should split.
+        log(f"layout: {layout} -> split (a facecam box is available)")
         layout = "split"
 
     # ---- captions and hook: sidecar, then the template, then the flags
@@ -276,8 +281,8 @@ def rerender(
     # ---- transcript: cached only. No transcription, no moments, no Gemini.
     cache_dir = cfg.dir("paths.work", "work") / "cache"
     cache_path = clipmod.transcript_cache_path(source, cache_dir, cfg)
-    transcript = clipmod.load_transcript(cache_path)
-    if transcript is None:
+    transcript = None if meta.get("caption_words") else clipmod.load_transcript(cache_path)
+    if transcript is None and not meta.get("caption_words"):
         warn(
             f"no cached transcript at {cache_path.name}, so captions cannot be rebuilt "
             "(run `run.py clip` once on this source to create the cache). "
@@ -285,7 +290,7 @@ def rerender(
         )
         transcript = []
 
-    words = clipmod.slice_words(transcript, start, length) if transcript else []
+    words = meta.get("caption_words") or (clipmod.slice_words(transcript, start, length) if transcript else [])
 
     w = int(cfg("video.width", 1080))
     h = int(cfg("video.height", 1920))
@@ -301,7 +306,7 @@ def rerender(
     )
     seam = float(clipmod.split_heights(h, ratio)[0]) if layout == "split" else None
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     work = cfg.dir("paths.work", "work") / f"{stamp}-rerender-{video.stem[:40]}"
     work.mkdir(parents=True, exist_ok=True)
 
@@ -389,7 +394,9 @@ def rerender(
             "file": str(out),
             "version": int(meta.get("version") or 1) + 1,
             "rerendered_from": str(video),
-            "rerendered_at": datetime.now().isoformat(timespec="seconds"),
+            "look_template": template,
+            "caption_words": words,
+            "rerendered_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "changes": _changes(meta, after),
             # The description is copied, not regenerated: rerender never calls the LLM.
             "metadata_reused": True,

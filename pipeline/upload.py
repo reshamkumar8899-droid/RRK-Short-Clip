@@ -150,12 +150,12 @@ def _close_media(media) -> None:
             pass
 
 
-def upload(path: Path, meta: dict, cfg, privacy: str | None = None) -> str:
+def upload(path: Path, meta: dict, cfg, privacy: str | None = None, *, credentials=None) -> str:
     """Upload one video and return its YouTube video id."""
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
 
-    youtube = build("youtube", "v3", credentials=_credentials(cfg), cache_discovery=False)
+    youtube = build("youtube", "v3", credentials=credentials or _credentials(cfg), cache_discovery=False)
 
     title = (meta.get("title") or path.stem)[:100]
     description = meta.get("description") or ""

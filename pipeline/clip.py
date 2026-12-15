@@ -17,7 +17,7 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import captions, llm, sources
@@ -390,6 +390,29 @@ def layout_filter(
             f"[fg]scale={w}:-2[fgs];"
             f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={fps}[vout]"
         )
+    if layout == "crop" and style == "reel" and facecam:
+        # Reel keeps the game full-screen, but a face is never cropped away: the
+        # webcam becomes a rounded bubble in the top-right corner. This is the
+        # punch-in look from the reference editor without giving up the game.
+        x, y, cw, ch = facecam
+        bubble_h = int(round(h * 0.26))
+        bubble_h = max(2, bubble_h - bubble_h % 2)
+        max_w = int(round(w * 0.55))
+        max_w = max(2, max_w - max_w % 2)
+        radius = 24
+        margin = max(20, int(round(w * 0.04)))
+        mask = _rounded_mask(radius)
+        return (
+            f"[0:v]split=2[main][cam];"
+            f"[main]scale={w}:{h}:force_original_aspect_ratio=increase,"
+            f"crop={w}:{h},setsar=1,fps={fps}[bg];"
+            f"[cam]crop={cw}:{ch}:{x}:{y},"
+            f"scale=w='trunc(min({max_w},{bubble_h}*iw/ih)/2)*2':h=-2,"
+            f"setsar=1,format=rgba,"
+            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='{mask}'[card];"
+            f"[bg][card]overlay=W-w-{margin}:{margin}:format=auto,"
+            f"format=yuv420p,setsar=1,fps={fps}[vout]"
+        )
     return (
         f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
         f"crop={w}:{h},setsar=1,fps={fps}[vout]"
@@ -534,6 +557,9 @@ def score_facecam(persistent) -> dict:
     ranked = sorted(per_corner.values(), key=lambda item: item["score"], reverse=True)
     best = dict(ranked[0])
     best["runner_up"] = ranked[1]["score"] if len(ranked) > 1 else 0.0
+    # Keep every corner, so a stream whose facecam is bottom-left is one click
+    # away even when a busier top-left overlay wins the automatic cut.
+    best["candidates"] = ranked
     return best
 
 
@@ -584,17 +610,32 @@ def detect_facecam(source: Path, width: int, height: int, preview: Path, margin:
     runner_up = float(best.get("runner_up") or 0.0)
     accepted = bool(small and accept_candidate(score, peak, runner_up))
 
-    if small:
-        scale_x = width / max(1, frames[0].shape[1])
-        scale_y = height / max(1, frames[0].shape[0])
-        sx, sy, sw, sh = small
-        box = (
+    scale_x = width / max(1, frames[0].shape[1])
+    scale_y = height / max(1, frames[0].shape[0])
+
+    def scaled(item: dict) -> dict:
+        sx, sy, sw, sh = item["box"]
+        scaled_box = (
             int(round(sx * scale_x)),
             int(round(sy * scale_y)),
             int(round(sw * scale_x)),
             int(round(sh * scale_y)),
         )
-        box = expand_box(box, width, height, margin)
+        scaled_box = expand_box(scaled_box, width, height, margin)
+        return {
+            "corner": item.get("corner", ""),
+            "score": float(item.get("score") or 0.0),
+            "peak": float(item.get("peak") or 0.0),
+            "box": scaled_box,
+        }
+
+    candidates = [scaled(item) for item in best.get("candidates", [])]
+    box = candidates[0]["box"] if candidates else None
+    if small and candidates:
+        box = next(
+            (c["box"] for c in candidates if c["corner"] == best.get("corner")),
+            box,
+        )
     else:
         box = None
 
@@ -602,6 +643,7 @@ def detect_facecam(source: Path, width: int, height: int, preview: Path, margin:
         {
             "box": box if accepted else None,
             "candidate": box,
+            "candidates": candidates,
             "score": score,
             "peak": peak,
             "accepted": accepted,
@@ -1042,7 +1084,9 @@ def game_votes(frames: list[Path], cfg) -> tuple[int, int] | None:
     yes = no = 0
     for frame in frames:
         try:
-            data = llm.chat_json(GAME_PROMPT, cfg, max_tokens=40, images=[frame])
+            # Gemini 3 spends part of the budget on thinking; 40 tokens produced
+            # "no text (MAX_TOKENS)" and skipped the check on every frame.
+            data = llm.chat_json(GAME_PROMPT, cfg, max_tokens=256, images=[frame])
         except Exception as exc:  # noqa: BLE001 - one bad frame is not fatal
             warn(f"game check: model failed on a frame ({exc})")
             continue
@@ -1396,7 +1440,7 @@ def plan_moments(
     for index, window in enumerate(windows, start=1):
         log(f"asking the LLM for moments (window {index}/{len(windows)})")
         try:
-            data = llm.chat_json(_moment_prompt(window), cfg, max_tokens=3000)
+            data = llm.chat_json(_moment_prompt(window), cfg, max_tokens=6000)
         except Exception as exc:  # noqa: BLE001 - fall back to loudness
             warn(f"moment finder window {index} failed ({exc})")
             continue
@@ -1849,9 +1893,9 @@ def build_meta(
         fallback = f"Clip from {source.stem}."
     fallback += "\n\n#clips #Shorts"
     return {
-        "title": fallback_title[:100],
-        "description": with_credit(fallback),
-        "tags": ["clips", "shorts", "highlights", "gaming"],
+        "title": ((hook or transcript_hook(transcript, 9)) if transcript else fallback_title)[:100],
+        "description": with_credit((transcript[:220].rstrip() + "\n\n" if transcript else "") + fallback),
+        "tags": list(dict.fromkeys(["clips", "shorts", "highlights"] + ([credit.lstrip("@")] if credit else []))),
         "transcript": transcript[:2000],
         "credit": credit,
         "source_url": source_url,
@@ -1936,7 +1980,9 @@ def clip_video(
         f"{info['duration']:.1f}s audio={'yes' if info['has_audio'] else 'no'}"
     )
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    if cfg("studio.batch", ""):
+        stamp += "-" + cfg("studio.batch")
     work = cfg.dir("paths.work", "work") / f"{stamp}-clip-{slugify(source.stem, 30)}"
     # Stable path on purpose: work/<run>/ is deleted after a render, and the whole
     # point of the preview is to be checkable afterwards.
@@ -1951,7 +1997,9 @@ def clip_video(
     if explicit:
         box = parse_facecam(explicit, info["width"], info["height"])
         log(f"facecam ({'--facecam' if facecam else 'allowed_sources'}): {box[0]}:{box[1]}:{box[2]}:{box[3]}")
-    elif layout in ("auto", "split") and not bottom_path:
+    elif not bottom_path and (layout in ("auto", "split") or style == "reel"):
+        # Reel needs the box too: it keeps the game full-screen and overlays the
+        # webcam as a bubble. Without this the face was silently cropped away.
         found = detect_facecam(source, info["width"], info["height"], preview, margin)
         if found["accepted"] and found["box"]:
             box = found["box"]
@@ -1974,7 +2022,7 @@ def clip_video(
             warn(f"auto-detect could not find a facecam: {where}")
             warn(f"  look at {found['preview']} - the candidate is drawn in red")
             warn("  then pass --facecam x:y:w:h or add it to allowed_sources[<channel>]")
-    if box:
+    if box and explicit:
         box = expand_box(box, info["width"], info["height"], margin)
     if bottom_path and not box:
         # Talking-only video: the source itself is the top pane, the b-roll is below.
@@ -1989,7 +2037,7 @@ def clip_video(
             "--layout split needs a facecam box: pass --facecam x:y:w:h, add "
             "allowed_sources[<channel>].facecam, or let auto-detect find it"
         )
-    if layout != "split" and explicit:
+    if layout != "split" and explicit and style != "reel":
         warn("--facecam is ignored unless --layout split")
     if style == "card" and layout != "split":
         warn("layout.style=card needs a facecam split - rendering the plain layout instead")
@@ -2023,9 +2071,10 @@ def clip_video(
             transcript = None
             skip_reason = f"transcription failed ({exc})"
         if transcript is None:
-            whisper_ready = False
-            warn("moment finder skipped: faster-whisper is not installed")
-            skip_reason = skip_reason or "faster-whisper is not installed"
+            if not skip_reason:
+                whisper_ready = False
+                skip_reason = "faster-whisper is not installed"
+            # A failed full-video pass can still succeed on the shorter clip audio.
         elif not transcript:
             skip_reason = "the transcript came back empty"
         else:
@@ -2042,6 +2091,24 @@ def clip_video(
     if not moments:
         warn("nothing to cut")
         return []
+
+    ordered = sorted(moments, key=lambda moment: moment["start"])
+    overlaps = any(b["start"] < a["end"] - 0.05 for a, b in zip(ordered, ordered[1:]))
+    if cfg("studio.batch", "") and (len(moments) < count or overlaps):
+        # Keep the strongest moment in each interval. Fill empty intervals with
+        # their own loudest window so short or quiet inputs yield distinct cuts.
+        slot = info["duration"] / count
+        filled = []
+        for index in range(count):
+            left, right = index * slot, (index + 1) * slot
+            best = next((m for m in moments if left <= m["start"] and m["end"] <= right + 0.001), None)
+            if best is None:
+                local = [(t-left, level) for t, level in series if left <= t < right]
+                best = loudness_moments(local, max(slot, min_len), 1, min_len, max_len)[0]
+                best.update(start=round(left + best["start"], 3), end=round(left + best["end"], 3))
+                best["reason"] = "Highlight from this section of the source"
+            filled.append(best)
+        moments = filled
 
     # Keep only moments that show actual game footage (majority of 3 frames).
     moments = filter_game_moments(moments, source, cfg, work, require_game)
@@ -2112,7 +2179,6 @@ def clip_video(
     )
     sfx_files = sfxmod.files(cfg) if sfxmod.enabled(cfg) else []
 
-    whisper_ready = True
     results: list[dict] = []
     for index, moment in enumerate(moments, start=1):
         start = float(moment["start"])
@@ -2171,6 +2237,8 @@ def clip_video(
             except Exception as exc:  # noqa: BLE001 - captions must not kill the clip
                 warn(f"clip {index}: transcription failed ({exc})")
 
+        if not words and transcript and (do_captions or hook_enabled):
+            words = slice_words(transcript, start, length)
         # The moment finder already wrote a hook; use it when it passes the same
         # 5-word + grounded checks, and only ask the LLM again when it does not.
         hook = ""
@@ -2281,6 +2349,8 @@ def clip_video(
                 "facecam": f"{box[0]}:{box[1]}:{box[2]}:{box[3]}" if box else "",
                 "split_ratio": ratio,
                 "captions": do_captions,
+                "caption_words": words or [],
+                "look_template": cfg("studio.template", ""),
                 "hook_enabled": hook_enabled,
                 "bottom": str(bottom_path) if bottom_path else "",
                 "watermark": wm.mode,

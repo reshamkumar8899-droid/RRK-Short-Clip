@@ -1,0 +1,25 @@
+{
+  "name": "classic-subtitles",
+  "layout": {
+    "style": "plain"
+  },
+  "captions": {
+    "enabled": true,
+    "position": "bottom",
+    "script": "original",
+    "fill_gaps": false
+  },
+  "caption": {
+    "font": "Arial",
+    "size": 72,
+    "spoken_color": "&H00FFFFFF",
+    "pending_color": "&H0000FFFF",
+    "outline": 3,
+    "shadow": 3,
+    "margin_v": 256
+  },
+  "words_per_caption": 6,
+  "hook": {
+    "enabled": false
+  }
+}

@@ -51,6 +51,55 @@ Then:
 Output lands in `out/` as `<timestamp>-<slug>.mp4` plus a matching `.json` with the title,
 description and tags.
 
+## Web Clip Studio
+
+There is a browser version of the studio at `/studio`: the pink/cyan editor look from the
+reference reel, wired to the real clips in `out/`. It is not a mock — the gallery, thumbnails,
+trim, re-cut, hook editing, upload check and new clip jobs all call the pipeline.
+
+Double-click **`Web Studio.bat`**. It starts one FastAPI server which also serves the built
+web app, then opens the browser. Or run it yourself:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+Open http://127.0.0.1:8000/studio. The landing page links there too. Only one process is needed:
+`backend/main.py` serves `frontend/dist` at the root, so there is no separate dev server to start.
+After changing the UI run `npm run build` in `frontend/` (the `.bat` builds it automatically when
+`dist/` is missing).
+
+For frontend development with hot reload, run `npm run dev` in `frontend/` and use
+http://localhost:5173/studio; Vite proxies `/api` to the backend on :8000.
+
+What the page does, against the same `out/` folder the CLI uses:
+
+| Control | Endpoint | What really happens |
+|---|---|---|
+| gallery + posters | `GET /api/studio/overview` | reads every `out/*.mp4` and its `.json` sidecar, renders cached ffmpeg thumbnails |
+| new clip (link / file) | `POST /api/studio/jobs` | detects live or recorded sources and runs a bounded review batch in a background job; the log streams in the dialog |
+| re-cut | `POST /api/studio/clips/{f}/rerender` | runs `run.py rerender` with the chosen style and split ratio |
+| edit hook | `POST /api/studio/clips/{f}/hook` | writes the hook into the sidecar, so the next re-cut burns it |
+| facecam box | `POST /api/studio/clips/{f}/detect-facecam` | returns the four corner candidates from the pipeline detector |
+| pick on frame | `GET /api/studio/clips/{f}/source-frame` | returns a source frame; drag a rectangle on it to set `x:y:w:h` exactly |
+| trim | `POST /api/studio/clips/{f}/trim` | runs the trim pipeline and writes `-trimmed.mp4` next to the original |
+| upload check | `POST /api/studio/clips/{f}/upload` | runs the real publisher in `dry_run` mode |
+| 22 tools panel | `GET /api/studio/overview` | reports ready / missing / external per tool by scanning the repo venv |
+
+### Make a batch and publish your pick
+
+1. Open **Web Studio.bat → new clip**. Paste the YouTube link, choose 3–10 clips and a template, then click **make clips**. A live link captures the next minute per requested clip. A completed stream or ordinary video uses the download pipeline. The job reports the actual count when filters exclude candidates.
+2. Choose a result under **Review your clips**. Play it, re-cut it or trim with fractional seconds. The editor offers five additional templates for interviews, reactions, karaoke and classic subtitles. The classic look adapts the [Subtitle Edit ASS reference style](https://github.com/SubtitleEdit/subtitleedit/blob/main/docs/reference/assa.md) for vertical video. Their accent colors come from the [Catppuccin palette](https://github.com/catppuccin/palette).
+3. Under **Publish a clip**, choose a destination and connect the account. Review the displayed account, title, description, tags and cover. YouTube starts at private. Instagram posts to the connected professional account. Use the upload button on the selected clip.
+4. To use vidIQ before public release, click **Prepare private YouTube upload for vidIQ**. Studio uploads the selected clip privately and opens its edit page. For an existing upload, use **Optimize in YouTube Studio with vidIQ**. Use the installed vidIQ extension’s **Magic Fill**, review the suggestions, and save. Returning to the editor loads the saved metadata for Instagram. You can also import it again and change the existing Short’s visibility from the editor. An optional Chrome/Edge helper in `integrations/vidiq` (Extensions → Developer mode → Load unpacked) clicks Magic Fill on this handoff when the control is visible. If vidIQ changes its interface or the tool is unavailable for the plan, use its toolbar directly. [vidIQ extension guide](https://support.vidiq.com/en/articles/13892020-uploading-and-editing-on-youtube-with-vidiq)
+
+**YouTube connection.** Enable YouTube Data API v3 in your Google Cloud project and create a Desktop OAuth client. Select its downloaded JSON in Studio or use the configured client file. If the consent screen is in testing, add your Google account as a test user. Google opens a browser to let you choose the channel. The editor saves the connection locally in the ignored secrets directory. It requests YouTube upload and management access to identify the channel, read saved metadata, set thumbnails and update the selected upload’s visibility. Cover application waits for video processing and can be retried independently. [Google thumbnail API](https://developers.google.com/youtube/data/reference/rest/v3/thumbnails/set)
+
+**Instagram connection.** Use a Meta app configured for Facebook Login for Business, a professional Instagram account linked to a Facebook Page and a Page access token with the required Instagram publishing permissions. Paste the token into the local connection form. Studio verifies the linked profile and uploads the MP4 directly to Meta, waits for processing, then publishes. Expired tokens can be replaced by reconnecting. Disconnect removes the local account file. [Meta publishing guide](https://developers.facebook.com/docs/instagram-platform/content-publishing/)
+
+Studio controls run on localhost. For the separate dashboard outside demo mode, configure `DEMO_MODE=false`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` (bcrypt) and `SECRET_KEY` in the backend environment.
+
 ## Clipping mode (long video -> vertical shorts)
 
 The second mode: give it a video you own or have permission to use, and it finds the loud moments,
@@ -89,7 +138,13 @@ cuts them, reframes to 1080x1920 and writes the same `.json` sidecar.
 
 Use `--style reel` (or choose **Template 1** in the menu) for the reference-reel look: the game fills
 the whole 1080x1920 frame, the hook sits in a rounded box at the top, captions are large and low,
-and the credit stays above the bottom UI. There is no facecam card or split.
+and the credit stays above the bottom UI.
+
+If a facecam box is known - auto-detected, saved in `allowed_sources`, or passed with `--facecam` -
+reel keeps the game full-screen and overlays the webcam as a rounded bubble in the top-right corner,
+so a reaction is never cropped away. When auto-detection misses a stream's layout, set the box in the
+web studio (see **Web Clip Studio**: the `facecam box` field, **detect**, or **pick on frame**) and
+re-cut. `card` uses the same box for its split: facecam card on top, game below.
 
 ```powershell
 run.py clip --file "D:\vods\stream.mp4" --style reel
@@ -524,7 +579,7 @@ line in `get_publisher`.
 | Platform | State |
 |---|---|
 | `youtube` | working. Wraps the existing upload, default privacy `private`, daily quota guard |
-| `instagram` | stub that refuses with what Reels actually needs |
+| `instagram` | local-file Reels publishing for a connected professional account |
 
 A `--dry-run` checks the quota and the placeholder/silent-voice guards, and reports what
 *would* happen without contacting the platform.
@@ -646,19 +701,6 @@ run.py trim --file "out\20261119-202319-ev14-2ayyi-ishowspeed-getting-wild-clip3
 The other comparison rows (manual multi-track timeline, transitions, animations, speed changes,
 audio mixing, ComfyUI noise/scene/background tools) are not part of this pipeline yet.
 
-## Later: Instagram / TikTok
+## Other destinations
 
-`publishers/instagram.py` is a stub on purpose. Reels cannot be published the way Shorts can:
-
-- the account must be a **Business or Creator** account - a personal account cannot publish
-  through the API at all - and it must be **linked to a Facebook Page**;
-- the app needs **App Review for `instagram_content_publish`**;
-- publishing is a two-step container flow, not one upload:
-  1. `POST /{ig-user-id}/media` with `media_type=REELS` + `video_url`
-  2. `POST /{ig-user-id}/media_publish` with the `creation_id` from step 1
-- the video must be reachable over **public HTTPS** (Instagram fetches it; this pipeline only has a
-  local file), so hosting is a prerequisite - an S3/Drive link, not localhost;
-- there is a per-account posting limit, roughly 25 API-published posts per 24 hours.
-
-For TikTok, `publishers/base.py` is the seam, and Postiz (what the reel uses) is an option if you
-would rather run a scheduler than talk to each API yourself.
+YouTube Shorts and Instagram Reels are supported in the web studio. Additional publishers can implement the interface in `publishers/base.py`.

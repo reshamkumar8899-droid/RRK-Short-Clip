@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Shorts Studio · vidIQ handoff",
+  "version": "1.0.0",
+  "description": "Open vidIQ Magic Fill for the Short selected in your local editor.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://studio.youtube.com/video/*/edit*"
+      ],
+      "js": [
+        "handoff.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

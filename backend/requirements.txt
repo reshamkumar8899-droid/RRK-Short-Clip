@@ -1,0 +1,16 @@
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.18
+python-jose[cryptography]>=3.3
+bcrypt>=4.0
+sqlmodel>=0.0.22
+aiofiles>=24.1
+websockets>=14.0
+pydantic-settings>=2.6
+
+# --- GPU-only dependencies (uncomment on a machine with CUDA) ---
+# unsloth
+# torch>=2.4
+# transformers>=4.46
+# trl>=0.12
+# peft>=0.13
