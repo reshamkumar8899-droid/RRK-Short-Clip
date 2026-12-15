@@ -1,0 +1,134 @@
+/** Talks to the clip server: this site itself, or the address saved in the phone app. */
+
+declare global {
+  interface Window {
+    Capacitor?: { isNativePlatform?: () => boolean };
+    /** Android's Back button: closes what is open on top and says whether there was any. */
+    closeTop?: () => boolean;
+    /** Android: the text another app shared, once. */
+    RrkShare?: { take: () => string };
+  }
+}
+
+export const isNative = () => Boolean(window.Capacitor?.isNativePlatform?.());
+
+const SERVER = "rrk-server";
+const TOKEN = "token";
+
+export const server = () => (isNative() ? localStorage.getItem(SERVER) || "" : "");
+export const mediaUrl = (path: string) => `${server()}${path}`;
+export const hasLogin = () => Boolean(localStorage.getItem(TOKEN)) && (!isNative() || Boolean(server()));
+
+export function cleanServer(text: string): string {
+  const raw = text.trim().replace(/\/+$/, "");
+  const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+  if (url.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(url.hostname)) {
+    throw new Error("The server address must start with https://");
+  }
+  return url.origin;
+}
+
+export function signOut() {
+  localStorage.removeItem(TOKEN);
+  window.dispatchEvent(new Event("signed-out"));
+}
+
+async function problem(res: Response): Promise<string> {
+  const body = await res.json().catch(() => null);
+  return typeof body?.detail === "string" ? body.detail : `The server answered with an error (${res.status}).`;
+}
+
+async function reach(url: string, opts: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, opts);
+  } catch {
+    throw new Error("Can't reach the server. Check your internet connection.");
+  }
+}
+
+export async function signIn(address: string, password: string) {
+  const base = isNative() ? cleanServer(address) : "";
+  const res = await reach(`${base}/api/auth/login`, {
+    method: "POST",
+    body: new URLSearchParams({ username: "admin", password }),
+  });
+  if (!res.ok) throw new Error(res.status === 401 ? "That password is not correct." : await problem(res));
+  if (isNative()) localStorage.setItem(SERVER, base);
+  localStorage.setItem(TOKEN, (await res.json()).access_token);
+}
+
+export async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+  const res = await reach(`${server()}/api/app${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${localStorage.getItem(TOKEN) || ""}`,
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    signOut();
+    throw new Error("Please sign in again.");
+  }
+  if (!res.ok) throw new Error(await problem(res));
+  return res.json();
+}
+
+/** XMLHttpRequest, because fetch cannot report how much of a big video is sent. */
+export function sendVideo(file: File, onProgress: (share: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${server()}/api/app/upload?name=${encodeURIComponent(file.name)}`);
+    xhr.setRequestHeader("Authorization", `Bearer ${localStorage.getItem(TOKEN) || ""}`);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (event) => event.lengthComputable && onProgress(event.loaded / event.total);
+    xhr.onerror = () => reject(new Error("The upload was interrupted. Try again."));
+    xhr.onload = () => {
+      if (xhr.status < 300) return resolve();
+      let message = "The upload did not work.";
+      try {
+        message = JSON.parse(xhr.responseText).detail || message;
+      } catch {
+        /* keep the plain message */
+      }
+      reject(new Error(message));
+    };
+    xhr.send(file);
+  });
+}
+
+export type QueueStatus = "waiting" | "working" | "done" | "failed" | "expired";
+
+export interface Home {
+  running: boolean;
+  progress: { title?: string; stage?: string; percent?: number };
+  queue: { id: string; title: string; url: string; status: QueueStatus; problem: string | null; at: number }[];
+  counts: { waiting: number; uploaded: number; clips: number };
+  daily_limit: number;
+  uploads_today: number;
+  last_run: { at: string; made: number; uploaded: number; waiting: number; problems: string[] } | null;
+  youtube: { id: string; name: string } | null;
+  vidiq: boolean;
+  schedule: { on: boolean; hours: number; managed: boolean };
+}
+
+export type ClipState = "ready" | "private" | "unlisted" | "public" | "check" | "failed";
+
+export interface AppClip {
+  filename: string;
+  video: string;
+  thumb: string;
+  title: string;
+  description: string;
+  tags: string[];
+  duration: number | null;
+  modified: number;
+  source: string;
+  score: number | null;
+  state: ClipState;
+  youtube_url: string;
+  problem: string | null;
+}
+
+/** Runs a request, shows how it went, and reloads the home data. */
+export type Act = (work: () => Promise<unknown>, done?: string) => Promise<boolean>;

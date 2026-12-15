@@ -27,3 +27,6 @@ backend/models/
 
 # The channels this PC clips automatically
 channels.txt
+
+# Built phone app
+release/

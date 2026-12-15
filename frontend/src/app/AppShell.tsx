@@ -1,0 +1,178 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import toast from "react-hot-toast";
+import { Film, House, Loader2, Radio, Settings2, type LucideIcon } from "lucide-react";
+import { call, hasLogin, isNative, server, signIn, type Act, type Home } from "./api";
+import HomeTab from "./HomeTab";
+import ClipsTab from "./ClipsTab";
+import AutoTab from "./AutoTab";
+import SettingsTab from "./SettingsTab";
+import "./app.css";
+
+type Tab = "home" | "clips" | "auto" | "settings";
+
+const TABS: { id: Tab; label: string; icon: LucideIcon }[] = [
+  { id: "home", label: "Create", icon: House },
+  { id: "clips", label: "Clips", icon: Film },
+  { id: "auto", label: "Autopilot", icon: Radio },
+  { id: "settings", label: "Settings", icon: Settings2 },
+];
+
+/** A link shared from another app, by the phone's share sheet or the web app's share target. */
+function takeSharedLink(): string {
+  const query = new URLSearchParams(window.location.search);
+  const text = [window.RrkShare?.take(), query.get("url"), query.get("text"), query.get("title")]
+    .map((value) => value?.match(/https?:\/\/\S+/)?.[0])
+    .find(Boolean);
+  if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
+  return text || "";
+}
+
+function Logo() {
+  return (
+    <span className="app-logo">
+      <img src="/icon.svg" alt="" width={32} height={32} />
+      <span>RRK Clips</span>
+    </span>
+  );
+}
+
+function SignIn({ onDone }: { onDone: () => void }) {
+  const [address, setAddress] = useState(server);
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await signIn(address, password);
+      onDone();
+    } catch (reason) {
+      setError(reason instanceof TypeError ? "That server address is not valid." : (reason as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="app-signin">
+      <form onSubmit={submit}>
+        <Logo />
+        <h1>Long videos in.<br />Shorts out.</h1>
+        {isNative() && (
+          <label>
+            Server address
+            <input value={address} onChange={(e) => setAddress(e.target.value)} required inputMode="url"
+              autoCapitalize="none" autoCorrect="off" placeholder="clips.example.com" />
+          </label>
+        )}
+        <label>
+          Password
+          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required
+            autoComplete="current-password" />
+        </label>
+        {error && <p className="app-error" role="alert">{error}</p>}
+        <button className="app-btn primary" disabled={busy}>
+          {busy && <Loader2 className="spin" size={18} />} Sign in
+        </button>
+      </form>
+    </main>
+  );
+}
+
+export default function AppShell() {
+  const [signedIn, setSignedIn] = useState(hasLogin);
+  const [tab, setTab] = useState<Tab>("home");
+  const [home, setHome] = useState<Home | null>(null);
+  const [offline, setOffline] = useState("");
+  const [shared, setShared] = useState(takeSharedLink);
+  const clearShared = useCallback(() => setShared(""), []);
+
+  const refresh = useCallback(async () => {
+    try {
+      setHome(await call<Home>("GET", "/home"));
+      setOffline("");
+    } catch (reason) {
+      setOffline((reason as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    const out = () => setSignedIn(false);
+    const link = () => {
+      const found = takeSharedLink();
+      if (!found) return;
+      setShared(found);
+      setTab("home");
+    };
+    window.addEventListener("signed-out", out);
+    window.addEventListener("shared-link", link);
+    return () => {
+      window.removeEventListener("signed-out", out);
+      window.removeEventListener("shared-link", link);
+    };
+  }, []);
+
+  const busy = Boolean(home?.running);
+  useEffect(() => {
+    if (!signedIn) return;
+    const tick = () => {
+      if (!document.hidden) void refresh();
+    };
+    tick();
+    const timer = setInterval(tick, busy ? 3000 : 12000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [signedIn, busy, refresh]);
+
+  if (!signedIn) return <SignIn onDone={() => setSignedIn(true)} />;
+
+  const act: Act = async (work, done) => {
+    try {
+      await work();
+      if (done) toast.success(done);
+      await refresh();
+      return true;
+    } catch (reason) {
+      toast.error((reason as Error).message);
+      return false;
+    }
+  };
+  const go = (id: Tab) => {
+    setTab(id);
+    window.scrollTo(0, 0);
+  };
+
+  return (
+    <div className="app">
+      <nav className="app-nav" aria-label="Main">
+        <Logo />
+        {TABS.map(({ id, label, icon: Icon }) => (
+          <button key={id} className={tab === id ? "on" : ""} aria-current={tab === id ? "page" : undefined}
+            onClick={() => go(id)}>
+            <span className="icon">
+              <Icon size={21} strokeWidth={tab === id ? 2.3 : 1.8} />
+              {id === "home" && busy && <i className="dot" />}
+            </span>
+            {label}
+          </button>
+        ))}
+      </nav>
+      <main className="app-main">
+        {offline && <p className="app-banner" role="status">{offline}</p>}
+        {tab === "home" && (
+          <HomeTab home={home} act={act} shared={shared} clearShared={clearShared}
+            openClips={() => go("clips")} openSettings={() => go("settings")} />
+        )}
+        {tab === "clips" && <ClipsTab home={home} openHome={() => go("home")} />}
+        {tab === "auto" && <AutoTab home={home} act={act} />}
+        {tab === "settings" && <SettingsTab home={home} act={act} />}
+      </main>
+    </div>
+  );
+}

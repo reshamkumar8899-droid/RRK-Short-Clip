@@ -872,6 +872,7 @@ def check_sources_unknown():
     unknown = sources.resolve(cfg, "somebody-else")
     assert unknown.name == "somebody-else", unknown
     assert unknown.credit == "@somebody-else", unknown
+    assert sources.resolve(cfg, "").credit == "", "an own file has nobody to credit"
     return "channels are optional metadata; unknown channels get a default credit"
 
 
@@ -1673,6 +1674,17 @@ def check_auto_links():
             assert auto.run(cfg)["made"] == 1
             auto.add_link(cfg, "https://youtu.be/abcdefghijk")
             assert auto.run(cfg)["made"] == 0 and got.call_count == 2 and clipped.call_count == 1
+            # A video sent from the app needs no download.
+            (auto.uploads_dir(cfg) / "1a2b-My game.mp4").write_bytes(b"x")
+            auto.add_file(cfg, "1a2b-My game.mp4")
+            assert auto.run(cfg, links_only=True)["made"] == 1 and got.call_count == 2
+            assert auto.Memory(cfg).videos["upload:1a2b-My game.mp4"]["title"] == "My game"
+            for bad in ("../account.json", "missing.mp4"):
+                try:
+                    auto.add_file(cfg, bad)
+                    raise AssertionError(bad)
+                except auto.AutoError:
+                    pass
             # The limit is covered by clips that still wait: the link is kept.
             memory = auto.Memory(cfg)
             memory.add_clips(["x.mp4"] * 6)

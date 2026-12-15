@@ -100,6 +100,26 @@ What the page does, against the same `out/` folder the CLI uses:
 
 Studio controls run on localhost. The clip gallery at `/dashboard` uses the demo login `admin` / `admin`, which only works from this computer. To use your own login, configure `DEMO_MODE=false`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` (bcrypt) and `SECRET_KEY` in the backend environment.
 
+## The RRK Clips app (phone and PC)
+
+One app for every device: add a link or a video, watch the progress, review the clips, and choose which
+become public. The source is `frontend/src/app`, its API is `backend/routes/mobile.py`.
+
+| Device | How |
+|---|---|
+| Windows | double-click **`RRK Clips.bat`** (password `admin`; it only opens on this PC) |
+| Android | install `release/RRK-Clips.apk`, then enter the server address and password |
+| iPhone | open the server address in Safari, then Share -> *Add to Home Screen* |
+
+The phone app needs a server with an `https://` address. Server mode is set with environment variables:
+`SERVER_MODE=true`, `DEMO_MODE=false`, `SECRET_KEY`, `ADMIN_PASSWORD_HASH` (bcrypt) and
+`ACCESS_TOKEN_EXPIRE_MINUTES=43200` (30 days). It refuses to start without a password of its own. The
+desktop Studio stays closed to the internet. In server mode the app also runs Autopilot on its schedule.
+
+Rebuild the Android app: `npm run build && npx cap sync android` in `frontend/`, then
+`gradlew assembleRelease` in `frontend/android/` with JDK 21. The signing key is in
+`%USERPROFILE%/RRKClips-signing`. Keep a copy: without it, updates cannot replace the installed app.
+
 ## Automatic mode
 
 Double-click **`Auto Clips.bat`** and **paste a video link**: the video is downloaded, clipped, and the

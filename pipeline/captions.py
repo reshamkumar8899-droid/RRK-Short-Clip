@@ -324,6 +324,10 @@ def build_ass(
     # lower-third position. The hook and credit are unaffected.
     position = position_mode(cfg)
     anchor = "" if seam is None or position != "seam" else seam_anchor(w, seam)
+    if credit and not anchor:
+        # Low captions would sit on the credit line, so they start just above it.
+        clear = int(cfg("credit.margin_v", 320)) + int(cfg("credit.size", 34)) + 14
+        marginv = max(marginv, clear)
     avail = max(120, w - marginl - marginr)
 
     styles = [

@@ -27,7 +27,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cleanup, clip, fetch, livehunt, livestream, state as ledger, studio_publish, templates, vidiq
+from . import (
+    cleanup,
+    clip,
+    fetch,
+    livehunt,
+    livestream,
+    runlock,
+    studio_publish,
+    templates,
+    vidiq,
+)
+from . import state as ledger
 from .config import ROOT, Cfg
 from .util import log, warn
 
@@ -186,20 +197,10 @@ class Memory:
 
 @contextlib.contextmanager
 def single_run(cfg):
-    """Only one run at a time; Windows drops the lock even after a crash."""
-    with (folder(cfg) / "lock").open("a+b") as handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise AutoError("an automatic run is already in progress") from None
+    """Only one run at a time."""
+    with runlock.hold(folder(cfg) / "lock") as held:
+        if not held:
+            raise AutoError("an automatic run is already in progress")
         yield
 
 
@@ -234,6 +235,22 @@ def add_link(cfg, text: str) -> str:
     return url
 
 
+def uploads_dir(cfg) -> Path:
+    """Videos sent from the phone or PC app."""
+    path = cfg.dir("paths.work", "work") / "uploads"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def add_file(cfg, name: str) -> str:
+    """Queue a video that is already in the uploads folder."""
+    if Path(name).name != name or not (uploads_dir(cfg) / name).is_file():
+        raise AutoError(f"no uploaded video {name!r}")
+    with (folder(cfg) / "links.txt").open("a", encoding="utf-8") as inbox:
+        inbox.write(f"upload:{name}\n")
+    return name
+
+
 def take_links(cfg, memory: Memory) -> None:
     """Move pasted links from the inbox into the queue."""
     inbox = folder(cfg) / "links.txt"
@@ -250,6 +267,14 @@ def take_links(cfg, memory: Memory) -> None:
 
 
 def _queue_link(memory: Memory, line: str) -> None:
+    if line.startswith("upload:"):
+        name = line[len("upload:"):].strip()
+        # "<id>-<title>.mp4"
+        memory.videos[f"upload:{name}"] = {
+            "status": "new", "asked": True, "title": Path(name).stem.partition("-")[2] or name,
+            "url": "", "file": name, "found_at": time.time(), "tries": 0,
+        }
+        return
     key, url = read_link(line)
     known = memory.videos.get(key, {})
     if known.get("status") == "done":
@@ -266,6 +291,8 @@ def _queue_link(memory: Memory, line: str) -> None:
 def clip_link(cfg, memory: Memory, key: str, settings: dict, cookies: str) -> int:
     """Clip a pasted link: a video, or the chat moments of a stream that is live."""
     entry = memory.videos[key]
+    if entry.get("file"):
+        return clip_video(cfg, memory, key, settings)
     meta = None
     # A failure is left to clip_video, which records it and counts the attempt.
     with contextlib.suppress(fetch.FetchError):
@@ -467,7 +494,11 @@ def clip_video(cfg, memory: Memory, video: str, settings: dict, meta: dict | Non
     log(f"=== {entry['title'] or video} ===")
     began = datetime.now(timezone.utc).replace(microsecond=0)
     try:
-        info = fetch.fetch(cfg, "", entry["url"], metadata=meta, reuse=True)
+        if entry.get("file"):
+            info = {"file": str(uploads_dir(cfg) / entry["file"]), "channel": "",
+                    "fetched_at": datetime.now(timezone.utc).isoformat()}
+        else:
+            info = fetch.fetch(cfg, "", entry["url"], metadata=meta, reuse=True)
         if datetime.fromisoformat(info["fetched_at"]) >= began:
             # Only what this mode downloaded itself is tidied up later.
             memory.downloads[info["file"]] = time.time()
@@ -558,20 +589,26 @@ def run(cfg, links_only: bool = False) -> dict:
         cookies = fetch.cookies_setting(cfg, None)
 
         # Pasted links come first and are not held to videos_per_run or their age.
-        take_links(cfg, memory)
-        asked = [key for key, entry in memory.videos.items()
-                 if entry.get("asked") and entry["status"] == "new"]
-        if not channels and not asked and not links_only:
-            problems.append("nothing to do: paste a video link or add a channel in Auto Clips.bat")
-        for number, key in enumerate(asked):
+        # The inbox is read again after each one: the app adds links during a run.
+        tried: set[str] = set()
+        while True:
+            take_links(cfg, memory)
+            asked = [key for key, entry in memory.videos.items()
+                     if entry.get("asked") and entry["status"] == "new" and key not in tried]
+            if not asked:
+                break
             if budget(cfg, memory) <= 0:
-                problems.append(f"{len(asked) - number} pasted link(s) wait: the daily upload limit "
+                problems.append(f"{len(asked)} video(s) wait: the daily upload limit "
                                 "is covered by clips that are already made")
                 break
+            key = asked[0]
+            tried.add(key)
             made += clip_link(cfg, memory, key, settings, cookies)
             if memory.videos[key].get("problem"):
                 problems.append(f"{memory.videos[key]['title'] or key}: {memory.videos[key]['problem']}")
             stopped = upload_waiting(cfg, memory) or stopped
+        if not (channels or tried or problems or links_only):
+            problems.append("nothing to do: paste a video link or add a channel in Auto Clips.bat")
 
         live: list[str] = []
         for url in channels:
@@ -634,7 +671,7 @@ def run(cfg, links_only: bool = False) -> dict:
 # -------------------------------------------------------------------- background
 
 
-def run_in_background(cfg) -> int:
+def run_in_background(cfg, links_only: bool = False) -> int:
     """The scheduled run: no window, output to a log file, a notification at the end."""
     path = folder(cfg) / "auto.log"
     if path.exists() and path.stat().st_size > 2_000_000:
@@ -644,12 +681,12 @@ def run_in_background(cfg) -> int:
         print(f"\n######## {datetime.now():%Y-%m-%d %H:%M}")
         _hide_child_windows()
         try:
-            last = run(cfg)
+            last = run(cfg, links_only)
         except Exception as exc:  # noqa: BLE001 - nobody is there to read a traceback
             warn(f"the run failed: {type(exc).__name__}: {exc}")
             notify("The automatic run failed", str(exc)[:200])
             return 1
-        if last["uploaded"] or last["made"] or last["problems"]:
+        if os.name == "nt" and (last["uploaded"] or last["made"] or last["problems"]):
             notify(
                 f"{last['made']} clip(s) made, {last['uploaded']} uploaded as private",
                 "; ".join(last["problems"])[:200] or "Review them in YouTube Studio.",

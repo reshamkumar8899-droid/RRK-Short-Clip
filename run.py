@@ -489,8 +489,10 @@ def cmd_auto(cfg, args) -> int:
     try:
         if args.action == "run":
             if args.background:
-                return auto.run_in_background(cfg)
-            auto.run(cfg)
+                return auto.run_in_background(cfg, args.links)
+            auto.run(cfg, args.links)
+        elif args.action == "queue":
+            print("queued", auto.add_file(cfg, args.item) if args.uploaded else auto.add_link(cfg, args.item))
         elif args.action == "vidiq":
             auto.connect_vidiq()
         elif args.action == "link":
@@ -612,6 +614,10 @@ def main(argv: list[str] | None = None) -> int:
     asub.add_parser("menu", help="the same, as a simple menu")
     ap = asub.add_parser("run", help="do one complete run now")
     ap.add_argument("--background", action="store_true", help="no window, write to work/auto/auto.log")
+    ap.add_argument("--links", action="store_true", help="only the pasted links, not the channels")
+    ap = asub.add_parser("queue", help="add a video link to the queue without starting a run")
+    ap.add_argument("item")
+    ap.add_argument("--uploaded", action="store_true", help="the name of a video in work/uploads")
     ap = asub.add_parser("link", help="clip one or more video links now and upload them as private")
     ap.add_argument("url", nargs="+", help="video link, in quotes")
     for name in ("add", "remove"):

@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -7,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from config import settings
-from routes import auth, clips, platforms, studio
+from routes import auth, clips, mobile, platforms, studio
 
 app = FastAPI(
     title="RRK Clip Studio",
@@ -22,6 +23,12 @@ origins = (
     if settings.allowed_origins
     else []
 )
+if not settings.demo_mode:
+    # The phone app's own pages. Its login is a token it sends itself, never a cookie.
+    origins += ["https://localhost", "capacitor://localhost"]
+
+if settings.server_mode:
+    threading.Thread(target=mobile.scheduler, daemon=True).start()
 
 # The web app is served from this same address, so no other site needs access
 # unless ALLOWED_ORIGINS names it.
@@ -53,6 +60,9 @@ app.add_middleware(SecurityHeadersMiddleware)
 class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         content_length = request.headers.get("content-length")
+        # Videos have their own, larger limit, checked while they are written.
+        if request.url.path == "/api/app/upload":
+            return await call_next(request)
         if content_length and int(content_length) > settings.max_upload_bytes:
             return JSONResponse(
                 status_code=413,
@@ -67,6 +77,8 @@ app.add_middleware(RequestSizeLimitMiddleware)
 app.include_router(studio.router, prefix="/api")
 app.include_router(platforms.router, prefix="/api")
 app.include_router(auth.router, prefix="/api")
+app.include_router(mobile.router, prefix="/api")
+app.include_router(mobile.media, prefix="/api")
 app.include_router(clips.router, prefix="/api")
 
 

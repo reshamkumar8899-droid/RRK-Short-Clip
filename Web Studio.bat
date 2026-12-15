@@ -44,6 +44,10 @@ goto :failed
 exit /b %errorlevel%
 
 :open
+if defined RRK_APP (
+    start "" msedge --app="%STUDIO_URL%/app"
+    exit /b 0
+)
 start "" "%STUDIO_URL%/studio"
 exit /b 0
 

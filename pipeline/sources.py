@@ -67,5 +67,7 @@ def resolve(cfg, channel: str) -> Source:
     key = normalize(wanted)
     if key and key in sources:
         return sources[key]
-    name = wanted or "unknown"
-    return Source(name=name, credit="@" + name.lstrip("@"))
+    if not wanted or wanted.lower() == "unknown":
+        # The user's own file: there is nobody to credit.
+        return Source(name="unknown")
+    return Source(name=wanted, credit="@" + wanted.lstrip("@"))
