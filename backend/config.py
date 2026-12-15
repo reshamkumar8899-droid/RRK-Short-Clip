@@ -7,14 +7,10 @@ _INSECURE_DEFAULT = "change-me-to-a-random-string"
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     secret_key: str = _INSECURE_DEFAULT
-    database_url: str = "sqlite:///./finetune.db"
-    upload_dir: str = "./uploads"
-    models_dir: str = "./models"
     clips_dir: str = "../out"
-    hf_token: str = ""
     access_token_expire_minutes: int = 480  # 8 hours
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MB
     allowed_origins: str = ""  # comma-separated; empty = same-origin only

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1225,11 +1226,19 @@ def validate_moment(
         return None
     # The spec is 20-60s regardless of a looser --min/--max on the command line.
     lo, hi = max(20.0, float(min_len)), min(60.0, float(max_len))
+    if hi < lo:
+        # Only a Studio batch on a short source asks for clips under 20s.
+        lo = float(min_len)
     if start < 0 or end > duration + 0.5:
         return None
     if end <= start:
         return None
     length = end - start
+    if hi < length <= 60.0:
+        # A good moment that is only longer than this run allows is shortened,
+        # not thrown away.
+        end = start + hi
+        length = hi
     if length < lo or length > hi:
         return None
     return {
@@ -1405,9 +1414,15 @@ def transcript_windows(
     return windows
 
 
-def _moment_prompt(window: str) -> str:
+def _moment_prompt(window: str, min_len: float = 20.0, max_len: float = 60.0) -> str:
+    prompt = MOMENT_PROMPT
+    if max_len < 60.0:
+        # Asking for 30-60s and then refusing anything over 25s wastes the call.
+        prompt = prompt.replace(
+            "30-60 second short", f"{min_len:.0f}-{max_len:.0f} second short"
+        )
     return (
-        MOMENT_PROMPT
+        prompt
         + '\n\nJSON shape: {"moments": [{"start": "H:MM:SS", "end": "H:MM:SS", '
         '"reason": "one line", "hook": "five words"}]}\n\nTranscript:\n'
         + window
@@ -1440,7 +1455,9 @@ def plan_moments(
     for index, window in enumerate(windows, start=1):
         log(f"asking the LLM for moments (window {index}/{len(windows)})")
         try:
-            data = llm.chat_json(_moment_prompt(window), cfg, max_tokens=6000)
+            data = llm.chat_json(
+                _moment_prompt(window, min_len, max_len), cfg, max_tokens=6000
+            )
         except Exception as exc:  # noqa: BLE001 - fall back to loudness
             warn(f"moment finder window {index} failed ({exc})")
             continue
@@ -1522,6 +1539,77 @@ def loudness_moments(
     return moments
 
 
+def _overlaps(moment: dict, others: list[dict]) -> bool:
+    return any(
+        moment["start"] < other["end"] - 0.05 and other["start"] < moment["end"] - 0.05
+        for other in others
+    )
+
+
+def fill_moments(
+    moments: list[dict],
+    series: list[tuple[float, float]],
+    duration: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+) -> list[dict]:
+    """Exactly `count` distinct moments, keeping as many picked ones as possible.
+
+    The picked moments stay where they are and the free time between them is
+    filled with its own loudest windows. Only when the free time is too broken up
+    to hold the missing clips is the weakest pick given up.
+    """
+    kept: list[dict] = []
+    # Loudness-only picks are not kept: the fill below finds the same peaks, and
+    # gives each one a section that sentence snapping has to respect.
+    picked = [moment for moment in moments if moment.get("llm") is not None]
+    for moment in sorted(picked, key=lambda item: item["score"], reverse=True):
+        if len(kept) < count and not _overlaps(moment, kept):
+            kept.append(moment)
+
+    while True:
+        need = count - len(kept)
+        edges = [0.0]
+        for moment in sorted(kept, key=lambda item: item["start"]):
+            edges += [moment["start"], moment["end"]]
+        edges.append(duration)
+        gaps = [(edges[i], edges[i + 1]) for i in range(0, len(edges), 2)]
+        shares = [0] * len(gaps)
+        for _ in range(need):
+            room = [
+                i for i, (left, right) in enumerate(gaps)
+                if (right - left) / (shares[i] + 1) >= min_len - 0.001
+            ]
+            if not room:
+                break
+            widest = max(room, key=lambda i: (gaps[i][1] - gaps[i][0]) / (shares[i] + 1))
+            shares[widest] += 1
+        if sum(shares) == need or not kept:
+            break
+        kept.pop()  # sorted strongest first, so this is the weakest
+
+    filled = list(kept)
+    for (left, right), share in zip(gaps, shares):
+        for index in range(share):
+            size = (right - left) / share
+            low = left + index * size
+            local = [(t - low, level) for t, level in series if low <= t < low + size]
+            found = loudness_moments(local, max(size, min_len), 1, min_len, max_len)
+            if not found:
+                continue
+            best = found[0]
+            best.update(
+                start=round(low + best["start"], 3),
+                end=round(low + best["end"], 3),
+                reason="Highlight from this section of the source",
+                # Sentence snapping may not push this clip into its neighbours.
+                bounds=(low, low + size),
+            )
+            filled.append(best)
+    return sorted(filled, key=lambda item: item["start"])
+
+
 def slice_words(words: list[dict], start: float, length: float) -> list[dict]:
     """Clip-time words for [start, start+length], from a source-time transcript."""
     end = start + length
@@ -1584,7 +1672,9 @@ def save_transcript(
     settings: dict | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    # Write then swap, so a run sharing the cache never reads half a transcript.
+    partial = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    partial.write_text(
         json.dumps(
             {
                 "version": TRANSCRIPT_VERSION,
@@ -1598,6 +1688,7 @@ def save_transcript(
         ),
         encoding="utf-8",
     )
+    os.replace(partial, path)
 
 
 def transcribe_full(
@@ -1645,7 +1736,8 @@ def transcribe_full(
     words: list[dict] = []
     for index, chunk_start in enumerate(starts, start=1):
         chunk_end = min(duration, chunk_start + chunk)
-        audio = cache_dir / f"chunk_{index:03d}.wav"
+        # The cache folder is shared, so two runs must not write the same wav.
+        audio = cache_dir / f"chunk_{cache.stem[-8:]}_{os.getpid()}_{index:03d}.wav"
         began = time.time()
         try:
             _extract_audio(source, chunk_start, chunk_end - chunk_start, audio)
@@ -2053,7 +2145,12 @@ def clip_video(
     # ---- moments: full transcript -> LLM -> loudness -> sentence boundaries
     whisper_ready = True
     moments_enabled = bool(cfg("moments.enabled", True))
-    cache_dir = cfg.dir("paths.work", "work") / "cache"
+    # A Studio batch has its own work folder but shares the transcript cache.
+    cache_dir = (
+        cfg.dir("paths.cache", "work/cache")
+        if cfg("paths.cache", "")
+        else cfg.dir("paths.work", "work") / "cache"
+    )
     transcript: list[dict] | None = None
     moments: list[dict] = []
     # Why the LLM picker was not used, so the fallback can say so in one line
@@ -2095,20 +2192,9 @@ def clip_video(
     ordered = sorted(moments, key=lambda moment: moment["start"])
     overlaps = any(b["start"] < a["end"] - 0.05 for a, b in zip(ordered, ordered[1:]))
     if cfg("studio.batch", "") and (len(moments) < count or overlaps):
-        # Keep the strongest moment in each interval. Fill empty intervals with
-        # their own loudest window so short or quiet inputs yield distinct cuts.
-        slot = info["duration"] / count
-        filled = []
-        for index in range(count):
-            left, right = index * slot, (index + 1) * slot
-            best = next((m for m in moments if left <= m["start"] and m["end"] <= right + 0.001), None)
-            if best is None:
-                local = [(t-left, level) for t, level in series if left <= t < right]
-                best = loudness_moments(local, max(slot, min_len), 1, min_len, max_len)[0]
-                best.update(start=round(left + best["start"], 3), end=round(left + best["end"], 3))
-                best["reason"] = "Highlight from this section of the source"
-            filled.append(best)
-        moments = filled
+        # Keep the picked moments and fill the free time between them, so short
+        # or quiet inputs still yield the requested number of distinct cuts.
+        moments = fill_moments(moments, series, info["duration"], count, min_len, max_len)
 
     # Keep only moments that show actual game footage (majority of 3 frames).
     moments = filter_game_moments(moments, source, cfg, work, require_game)
@@ -2202,6 +2288,9 @@ def clip_video(
                     start, finish = snap_window(
                         start, finish, around, info["duration"], min_len, max_len
                     )
+                    low, high = moment.get("bounds") or (0.0, info["duration"])
+                    if start < low - 0.05 or finish > high + 0.05:
+                        start, finish = was, round(was + (length or target), 3)
                     length = round(finish - start, 3)
                     moment.update({"start": start, "end": finish, "length": length})
                     if abs(start - was) > 0.01:

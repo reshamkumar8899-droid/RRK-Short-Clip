@@ -278,6 +278,12 @@ def cmd_upload(cfg, args) -> int:
         return 1
     meta = templatesmod.apply(meta, template)
     meta["file"] = str(path)
+    if meta.get("video_id") and not args.dry_run and not getattr(args, "again", False):
+        warn(
+            f"{path.name} was already uploaded: {meta.get('url') or meta['video_id']} "
+            "(pass --again to upload a second copy)"
+        )
+        return 1
     privacy = (
         args.privacy
         or str(template.get("privacy") or "").strip()
@@ -477,6 +483,32 @@ def cmd_fetch(cfg, args) -> int:
     return 0
 
 
+def cmd_cleanup(cfg, args) -> int:
+    from pipeline import cleanup
+
+    try:
+        unused = cleanup.unused_downloads(cfg)
+    except cleanup.CleanupError as exc:
+        warn(str(exc))
+        return 1
+    total = 0
+    for path in unused:
+        size = path.stat().st_size
+        total += size
+        print(f"{size / 1e6:8.0f} MB  {path}")
+    if not unused:
+        print("nothing to clean up: every download is used by a clip in out/")
+        return 0
+    if not args.delete:
+        print(f"\n{len(unused)} unused download(s), {total / 1e9:.2f} GB. Add --delete to remove them.")
+        return 0
+    failed = cleanup.delete(unused)
+    for path in failed:
+        warn(f"could not delete {path} (is it open?)")
+    print(f"\ndeleted {len(unused) - len(failed)} of {len(unused)} download(s)")
+    return 1 if failed else 0
+
+
 def cmd_livehunt(cfg, args) -> int:
     from pipeline import livehunt
 
@@ -534,6 +566,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--privacy", choices=["public", "unlisted", "private"], default=None)
     p.add_argument("--dry-run", action="store_true",
                    help="show what would be uploaded without sending anything")
+    p.add_argument("--again", action="store_true",
+                   help="upload a second copy of a clip that was already uploaded")
+
+    p = sub.add_parser("cleanup", help="list downloaded videos that no clip uses any more")
+    p.add_argument("--delete", action="store_true", help="delete them (default: only list)")
 
     p = sub.add_parser("voices", help="list edge-tts voices")
     p.add_argument("--filter", default="en-US")
@@ -652,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
         "rerender": cmd_rerender,
         "trim": cmd_trim,
         "fetch": cmd_fetch,
+        "cleanup": cmd_cleanup,
         "livehunt": cmd_livehunt,
         "template": cmd_template,
         "monetize": cmd_monetize,

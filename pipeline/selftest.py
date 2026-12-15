@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import types
 from pathlib import Path
@@ -1326,6 +1327,195 @@ def check_livechat_parse():
         assert abs(shifted_peak - 5.0) <= 15.0, shifted_peak
         shutil.rmtree(tmp, ignore_errors=True)
     return "chat replay offsets and paid/membership weights become 0..1 spikes"
+
+
+def check_livechat_json_lines():
+    from . import livechat
+
+    def line(second):
+        item = {"liveChatTextMessageRenderer": {"message": "a\u2028b"}}
+        return json.dumps(
+            {"replayChatItemAction": {
+                "videoOffsetTimeMsec": str(second * 1000),
+                "actions": [{"addChatItemAction": {"item": item}}],
+            }},
+            ensure_ascii=False,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "vod.mp4"
+        source.write_bytes(b"x")
+        # What yt-dlp really writes: one action per line. The last one is cut off.
+        rows = [line(s) for s in (10, 100, 101, 102, 103)] + [line(104)[:40]]
+        (Path(tmp) / "vod.live_chat.json").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        scores = livechat.spikes(source, 200.0, _Cfg({}))
+    assert scores, "a JSON Lines replay must be read"
+    assert abs(max(scores, key=lambda item: item[1])[0] - 100.0) <= 15.0, scores
+    return "yt-dlp's one-action-per-line replay is read; a cut-off line is skipped"
+
+
+def check_fill_moments():
+    def pick(start, length, score):
+        return {"start": float(start), "end": float(start + length), "length": float(length),
+                "llm": 0.9, "score": score, "reason": "picked", "hook": ""}
+
+    def distinct(moments, duration):
+        ordered = sorted(moments, key=lambda m: m["start"])
+        assert ordered[0]["start"] >= 0 and ordered[-1]["end"] <= duration + 0.01, ordered
+        assert all(b["start"] >= a["end"] - 0.05 for a, b in zip(ordered, ordered[1:])), ordered
+
+    series = _flat_series(600.0)
+    # Every one of these crosses a 60s slot edge; they used to be thrown away.
+    picks = [pick(s, 45, 0.9 - i / 100) for i, s in enumerate((40, 110, 170, 290, 350, 400, 470, 530))]
+    filled = clip.fill_moments(picks, series, 600.0, 10, 20.0, 60.0)
+    assert len(filled) == 10, len(filled)
+    assert sum(m["reason"] == "picked" for m in filled) == 8, filled
+    distinct(filled, 600.0)
+
+    # No picks at all: one clip from each equal section.
+    filled = clip.fill_moments([], series, 600.0, 5, 20.0, 60.0)
+    assert len(filled) == 5 and all(m.get("bounds") for m in filled), filled
+    distinct(filled, 600.0)
+
+    # No room left for the missing clip: the weakest pick goes, the best stays.
+    picks = [pick(15, 45, 0.9), pick(75, 45, 0.5)]
+    filled = clip.fill_moments(picks, series, 130.0, 3, 20.0, 60.0)
+    assert len(filled) == 3 and picks[0] in filled and picks[1] not in filled, filled
+    distinct(filled, 130.0)
+
+    # Short sources: a pick that is only too long is shortened, not refused.
+    short = clip.validate_moment({"start": 0, "end": 30}, 50.0, 10.0, 16.7)
+    assert short and short["length"] == 16.7, short
+    assert "20-30 second short" in clip._moment_prompt("x", 20.0, 30.0)
+    return "picked moments survive wherever they are; only the free time is filled"
+
+
+def check_live_window():
+    from . import livestream
+
+    base = "https://x.test/live/"
+    text = (
+        "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000+00:00\n"
+        + "".join(f"#EXTINF:5.0,\nseg{i}.ts\n" for i in range(100))
+    )
+    _, rows = livestream.parse_playlist(text, base)
+    zero = rows[0]["start"]
+    assert len(rows) == 100 and rows[-1]["end"] == zero + 500, rows[-1]
+    assert rows[2]["url"] == base + "seg2.ts", rows[2]
+
+    # YouTube's live audio has no acodec at all; only "none" means silent.
+    def fmt(number, height, vcodec, acodec):
+        return {"format_id": number, "height": height, "vcodec": vcodec, "acodec": acodec,
+                "url": base + number, "protocol": "m3u8_native"}
+
+    meta = {"formats": [fmt("233", None, "none", None), fmt("234", None, "none", None),
+                        fmt("270", 1080, "avc1", "none"), fmt("232", 720, "avc1", "none")]}
+    assert [f["format_id"] for f in livestream.pick_formats(meta)] == ["270", "234"]
+    assert [f["format_id"] for f in livestream.pick_formats(meta, 720)] == ["232", "234"]
+
+    saved = livestream._get
+    livestream._get = lambda url, headers: types.SimpleNamespace(text=text, content=b"")
+    try:
+        livestream.save_window(meta, zero - 9000, zero - 8910, Path("never.mp4"))
+        raise AssertionError("a moment older than the rewind window must be refused")
+    except livestream.LiveError as exc:
+        assert "rewound" in str(exc), exc
+    finally:
+        livestream._get = saved
+    return "pieces are timed by the wall clock, audio is found, too-old moments are refused"
+
+
+def check_livehunt_clips_running_stream():
+    from . import fetch, livehunt, livestream
+
+    windows, clipped = [], []
+    meta = {"id": "abcdefghijk", "is_live": True, "release_timestamp": 1000.0, "channel": "c"}
+    saved = (fetch._dump_metadata, livestream.save_window, clip.clip_video)
+
+    def save_window(meta, start, end, dest):
+        windows.append((start, end))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x")
+        return end - start
+
+    fetch._dump_metadata = lambda url, timeout=120, cookies_from_browser="": meta
+    livestream.save_window = save_window
+    clip.clip_video = lambda path, cfg, **kw: clipped.append(kw) or [{"file": "x"}]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            made = livehunt._clip_all(
+                _queue_cfg(tmp), "https://youtu.be/abcdefghijk", "", [{"time_seconds": 500.0}]
+            )
+    finally:
+        fetch._dump_metadata, livestream.save_window, clip.clip_video = saved
+    assert made == 1 and windows == [(1470.0, 1560.0)], (made, windows)
+    assert clipped[0]["source_url"] == "https://youtu.be/abcdefghijk", clipped
+    return "a spike is clipped while the stream is still running"
+
+
+def check_make_upload_is_counted():
+    from unittest.mock import patch
+
+    from . import make as makemod
+    from . import render, state, tts
+
+    script_data = {"title": "T", "description": "D", "tags": [], "words": 1, "source": "llm",
+                   "scenes": [{"text": "hi", "visual": "v"}]}
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _queue_cfg(tmp, publish={"youtube": {"daily_limit": 1}})
+        cfg.data["paths"]["assets"] = tmp
+        with patch.object(state, "STATE_FILE", Path(tmp) / "state.json"), \
+                patch.object(makemod.scriptmod, "build", return_value=script_data), \
+                patch.object(tts, "synth", return_value=([], 1.0, False)), \
+                patch.object(tts, "pad_tail", return_value=1.0), \
+                patch.object(visuals, "fetch", return_value=None), \
+                patch.object(makemod, "ffprobe_duration", return_value=1.0), \
+                patch.multiple(render, scene_clip=lambda *a: None, concat=lambda *a: None,
+                               assemble_voice=lambda *a: None, pick_music=lambda cfg: None,
+                               mux=lambda *a, **k: None), \
+                patch.object(captions, "build_ass", return_value=None), \
+                patch.object(upload, "upload", return_value="vid1") as sent:
+            first = makemod.make("one", cfg, do_upload=True)
+            second = makemod.make("two", cfg, do_upload=True)
+            counted = state.uploads_today("youtube")
+        sidecar = json.loads(Path(first["file"]).with_suffix(".json").read_text(encoding="utf-8"))
+    assert counted == 1 and sent.call_count == 1, (counted, sent.call_count)
+    assert sidecar["video_id"] == "vid1" and sidecar["url"].endswith("/vid1"), sidecar
+    assert "daily limit" in second["upload_error"], second
+    assert "video_id" not in state.without_upload(sidecar)
+    return "make --upload counts towards the daily limit and is recorded in the sidecar"
+
+
+def check_download_reuse_and_cleanup():
+    import os
+
+    from . import cleanup, fetch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _Cfg({"paths": {"out": str(root / "out"), "work": str(root / "work")}})
+        folder = root / "work" / "downloads"
+        folder.mkdir(parents=True)
+        (root / "out").mkdir()
+        for name in ("used", "unused", "fresh"):
+            video = folder / f"{name}-Title.mp4"
+            video.write_bytes(b"x")
+            video.with_suffix(".fetch.json").write_text('{"channel": "c", "start": null}', encoding="utf-8")
+            if name != "fresh":
+                os.utime(video, (1, 1))
+        (root / "out" / "a.json").write_text(
+            json.dumps({"source": str(folder / "used-Title.mp4")}), encoding="utf-8"
+        )
+        assert fetch.find_download(folder, "used")["file"].endswith("used-Title.mp4")
+        assert fetch.find_download(folder, "use") is None, "only the whole id may match"
+        assert [p.name for p in cleanup.unused_downloads(cfg)] == ["unused-Title.mp4"]
+        (root / "out" / "b.json").write_text("{broken", encoding="utf-8")
+        try:
+            cleanup.unused_downloads(cfg)
+            raise AssertionError("an unreadable sidecar must stop the cleanup")
+        except cleanup.CleanupError:
+            pass
+    return "a finished download is reused; cleanup lists only old files no clip uses"
 
 
 def check_chat_moments():
@@ -4742,6 +4932,12 @@ CHECKS: list[tuple[str, object]] = [
     ("llm fallback on 503", check_chat_falls_back),
     ("llm no fallback on 401", check_chat_stops_on_auth_error),
     ("llm probe hints", check_probe_notes),
+    ("chat replay json lines", check_livechat_json_lines),
+    ("studio keeps picked moments", check_fill_moments),
+    ("live stream window", check_live_window),
+    ("livehunt clips a running stream", check_livehunt_clips_running_stream),
+    ("make upload is counted", check_make_upload_is_counted),
+    ("download reuse and cleanup", check_download_reuse_and_cleanup),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),
     ("script validation", check_script_validation),
@@ -4857,6 +5053,9 @@ CHECKS: list[tuple[str, object]] = [
 def run(verbose: bool = True) -> int:
     """Run every check. Returns the number of failures."""
     failures = 0
+    # The checks mock the network, but the LLM client still wants a key to be set.
+    saved_key = os.environ.get("GEMINI_API_KEY")
+    os.environ["GEMINI_API_KEY"] = "selftest-not-a-real-key"
     saved_wait = llm.POST_RETRY_WAIT
     llm.POST_RETRY_WAIT = 0  # no real sleeping inside the checks
     try:
@@ -4877,5 +5076,9 @@ def run(verbose: bool = True) -> int:
                     print(f"  {PASS}  {name}  -> {detail}")
     finally:
         llm.POST_RETRY_WAIT = saved_wait
+        if saved_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = saved_key
     print(f"\n{len(CHECKS) - failures}/{len(CHECKS)} checks passed")
     return failures

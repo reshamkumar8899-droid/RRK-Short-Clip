@@ -19,7 +19,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import captions, sources
+from . import captions, sources, state
 from .util import log, warn
 
 # A sidecar without these cannot be rerendered: guessing any of them would either
@@ -387,7 +387,7 @@ def rerender(
         "style": style,
         "lut": str(lut_path) if lut_path else "",
     }
-    new_meta = dict(meta)
+    new_meta = state.without_upload(meta)
     new_meta.update(after)
     new_meta.update(
         {

@@ -40,6 +40,35 @@ def find_chat_file(source: Path | None) -> Path | None:
     return matches[0] if matches else None
 
 
+def _read_replay(path: Path) -> list:
+    """Every chat action in the file.
+
+    yt-dlp writes JSON Lines (one action per line); other tools write a single
+    JSON document. A truncated last line is skipped instead of losing the replay.
+    """
+    text = path.read_text(encoding="utf-8-sig")
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, list) else [data]
+    except ValueError:
+        pass
+    rows: list = []
+    bad = 0
+    # Not splitlines(): chat text may hold U+2028, which is legal inside JSON.
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            bad += 1
+    if not rows:
+        raise ValueError("no readable chat actions")
+    if bad:
+        warn(f"chat replay: skipped {bad} unreadable line(s) in {path.name}")
+    return rows
+
+
 def _seconds(value) -> float | None:
     try:
         return float(value) / 1000.0
@@ -112,7 +141,7 @@ def spikes(source: Path | None, duration: float, cfg=None) -> list[tuple[float, 
     if path is None or duration <= 0:
         return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = _read_replay(path)
     except (OSError, ValueError) as exc:
         warn(f"could not read the chat replay ({path.name}: {exc})")
         return []

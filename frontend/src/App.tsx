@@ -4,9 +4,6 @@ import LandingPage from "./pages/LandingPage";
 import LoginPage from "./pages/LoginPage";
 import DashboardLayout from "./layouts/DashboardLayout";
 import DashboardPage from "./pages/DashboardPage";
-import TrainingPage from "./pages/TrainingPage";
-import DatasetsPage from "./pages/DatasetsPage";
-import ModelsPage from "./pages/ModelsPage";
 import ClipStudioPage from "./pages/ClipStudioPage";
 
 export default function App() {
@@ -30,9 +27,6 @@ export default function App() {
         <Route path="/login" element={<LoginPage />} />
         <Route path="/dashboard" element={<DashboardLayout />}>
           <Route index element={<DashboardPage />} />
-          <Route path="training" element={<TrainingPage />} />
-          <Route path="datasets" element={<DatasetsPage />} />
-          <Route path="models" element={<ModelsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

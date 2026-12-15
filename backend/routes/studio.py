@@ -618,11 +618,12 @@ def _python() -> str:
     return sys.executable
 
 
-def _new_job(kind: str, label: str) -> dict:
+def _new_job(kind: str, label: str, target: str = "") -> dict:
     job = {
         "id": uuid.uuid4().hex[:10],
         "kind": kind,
         "label": label,
+        "target": target,
         "status": "queued",
         "created": time.time(),
         "started": None,
@@ -714,8 +715,13 @@ def create_job(body: JobRequest) -> dict:
         if not source.is_file():
             raise HTTPException(400, f"no such file: {body.file}")
 
+    target = body.url.strip() if body.source == "url" else str(source.resolve())
+    with _LOCK:
+        if any(j.get("target") == target and j["status"] in ("queued", "running") for j in _JOBS.values()):
+            raise HTTPException(409, "This video is already being clipped. Wait for that job to finish.")
+
     label = body.url if body.source == "url" else Path(body.file).name
-    job = _new_job("clip", f"clip {label}")
+    job = _new_job("clip", f"clip {label}", target)
     argv = ["-m", "pipeline.studio_batch", "--job", job["id"], "--count", str(body.count)]
     if body.source == "url":
         argv.extend(["--url", body.url.strip()])

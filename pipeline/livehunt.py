@@ -11,8 +11,9 @@ The flow mirrors how a viewer would hunt for highlights:
    bucket that runs `--threshold` times its rolling baseline is a spike;
 4. spikes are written to `work/livehunt/<stream-id>/` as they arrive, so a
    Ctrl+C or a crash never loses the moments already found;
-5. when the hunt ends, each spike is downloaded as a 30s-before / 60s-after
-   window through `fetch` and clipped with the normal clip pipeline.
+5. when the hunt ends, each spike is saved as a 30s-before / 60s-after window
+   and clipped with the normal clip pipeline. A finished stream goes through
+   `fetch`; one that is still running is read from its rewind window.
 
 Only counts and weights ever leave the chat: message text and authors are never
 logged, stored, or printed. Browser cookies follow `fetch`'s rules too - only the
@@ -28,7 +29,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import fetch
+from . import fetch, livestream
 from .util import log, short_hash, warn
 
 # A spike is this many times the rolling average, unless a paid/member message
@@ -466,6 +467,32 @@ def _monitor(
 # ----------------------------------------------------------------- the clipping
 
 
+def _wall_clock(meta: dict, spike: dict) -> float | None:
+    """When the spike happened, in epoch seconds."""
+    started = stream_start(meta)
+    if started is not None:
+        return started + float(spike.get("time_seconds") or 0.0)
+    # No start time: spike times count from the monitor, but each one was also
+    # stamped with the clock when it was found.
+    try:
+        return datetime.fromisoformat(str(spike.get("timestamp_utc") or "")).timestamp()
+    except ValueError:
+        return None
+
+
+def _save_live(cfg, meta: dict, spike: dict) -> dict:
+    """Save the window around a spike from a stream that is still running."""
+    when = _wall_clock(meta, spike)
+    if when is None:
+        raise HuntError("the time of this moment is unknown")
+    seconds = int(float(spike.get("time_seconds") or 0.0))
+    folder = cfg.dir("paths.work", "work") / "downloads"
+    path = folder / f"{stream_id(meta)}-live-{_hms(seconds).replace(':', '-')}.mp4"
+    length = livestream.save_window(meta, when - WINDOW_BEFORE, when + WINDOW_AFTER, path)
+    log(f"saved: {path} ({length:.0f}s)")
+    return {"file": str(path), "channel": meta.get("channel") or meta.get("uploader") or ""}
+
+
 def _clip_all(cfg, url: str, channel: str, spikes: list[dict], cookies: str = "") -> int:
     """Download a window around each spike and run the normal clip pipeline."""
     from . import clip as clipmod
@@ -477,15 +504,21 @@ def _clip_all(cfg, url: str, channel: str, spikes: list[dict], cookies: str = ""
         end = moment + WINDOW_AFTER
         log(f"[{index}/{len(spikes)}] downloading {_hms(start)}-{_hms(end)} ...")
         try:
-            info = fetch.fetch(
-                cfg,
-                channel,
-                url,
-                start=_hms(start),
-                end=_hms(end),
-                cookies_from_browser=cookies or None,
-                download_chat=False,
-            )
+            # Asked again for every moment: the stream can end while we clip.
+            meta = fetch._dump_metadata(url, cookies_from_browser=cookies)
+            if livestream.is_live(meta):
+                info = _save_live(cfg, meta, spike)
+            else:
+                info = fetch.fetch(
+                    cfg,
+                    channel,
+                    url,
+                    start=_hms(start),
+                    end=_hms(end),
+                    cookies_from_browser=cookies or None,
+                    download_chat=False,
+                    metadata=meta,
+                )
         except (fetch.FetchError, OSError, RuntimeError, ValueError) as exc:
             warn(f"could not download the moment at {_hms(moment)}: {exc}")
             continue
@@ -496,7 +529,10 @@ def _clip_all(cfg, url: str, channel: str, spikes: list[dict], cookies: str = ""
         log(f"clipping {path.name} ...")
         try:
             results = clipmod.clip_video(
-                path, cfg, channel=str(info.get("channel") or channel or "")
+                path,
+                cfg,
+                channel=str(info.get("channel") or channel or ""),
+                source_url=url,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             warn(f"could not clip the moment at {_hms(moment)}: {exc}")

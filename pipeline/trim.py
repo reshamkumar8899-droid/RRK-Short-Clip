@@ -11,6 +11,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import state
 from .util import ffmpeg, ffprobe_duration
 
 
@@ -92,6 +93,7 @@ def trim_clip(path: Path, start: str = "0", end: str = "") -> Path:
     if meta.get("caption_words"):
         from .clip import slice_words
         meta["caption_words"] = slice_words(meta["caption_words"], begin, length)
+    meta = state.without_upload(meta)
     meta["file"] = str(out)
     meta["duration"] = round(length, 3)
     if isinstance(meta.get("start"), (int, float)):

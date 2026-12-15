@@ -161,6 +161,9 @@ def publish(cfg, platform, body, action="publish"):
                 raise ValueError("YouTube could not find the uploaded clip.")
             snippet = rows[0]["snippet"]
             return {k: snippet.get(k, [] if k == "tags" else "") for k in ("title", "description", "tags")}
+        if platform == "youtube" and meta.get("video_id"):
+            raise ValueError(f"This clip is already on YouTube: {meta.get('url') or meta['video_id']}. "
+                             "Trim or re-cut it to publish a new version.")
         ok, reason = get_publisher(cfg, platform).quota_ok()
         if not ok:
             raise ValueError(reason)

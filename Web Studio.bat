@@ -14,7 +14,7 @@ if errorlevel 1 (
 if not exist "backend\.venv\Scripts\python.exe" (
     py -3.12 -m venv backend\.venv || goto :failed
 )
-"backend\.venv\Scripts\python.exe" -c "import uvicorn, sqlmodel, pydantic_settings, bcrypt, jose, multipart" >nul 2>&1
+"backend\.venv\Scripts\python.exe" -c "import uvicorn, fastapi, pydantic_settings, bcrypt, jose, multipart" >nul 2>&1
 if errorlevel 1 (
     "backend\.venv\Scripts\python.exe" -m pip install -r backend\requirements.txt || goto :failed
 )

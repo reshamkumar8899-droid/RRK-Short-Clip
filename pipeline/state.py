@@ -62,6 +62,15 @@ def record_upload(platform: str, video_id: str, url: str, privacy: str, **extra)
     save(data)
 
 
+# Where a clip was published. A trimmed or re-cut copy is a new, unpublished video,
+# so these never carry over to it.
+UPLOAD_FIELDS = ("video_id", "url", "privacy", "uploaded_at", "upload_error")
+
+
+def without_upload(meta: dict) -> dict:
+    return {key: value for key, value in meta.items() if key not in UPLOAD_FIELDS}
+
+
 def uploads_today(platform: str) -> int:
     """Uploads already made to `platform` on the current UTC day."""
     today = datetime.now(timezone.utc).date().isoformat()

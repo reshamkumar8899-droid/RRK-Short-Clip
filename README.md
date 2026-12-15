@@ -6,7 +6,7 @@ to YouTube. It is the same shape of setup as the reel you sent: a folder of scri
 work, Postiz swapped for the YouTube API so there is nothing extra to host.
 
 ```
-topic â”€â”€â–º LLM script â”€â”€â–º edge-tts voice â”€â”€â–º Pexels b-roll â”€â”€â–º ffmpeg â”€â”€â–º out/*.mp4 â”€â”€â–º YouTube
+topic ──► LLM script ──► edge-tts voice ──► Pexels b-roll ──► ffmpeg ──► out/*.mp4 ──► YouTube
           (Gemini)       (+ word timings)    (portrait clips)    (captions,   (+ .json
                                                                 mix, encode)   metadata)
 ```
@@ -98,7 +98,7 @@ What the page does, against the same `out/` folder the CLI uses:
 
 **Instagram connection.** Use a Meta app configured for Facebook Login for Business, a professional Instagram account linked to a Facebook Page and a Page access token with the required Instagram publishing permissions. Paste the token into the local connection form. Studio verifies the linked profile and uploads the MP4 directly to Meta, waits for processing, then publishes. Expired tokens can be replaced by reconnecting. Disconnect removes the local account file. [Meta publishing guide](https://developers.facebook.com/docs/instagram-platform/content-publishing/)
 
-Studio controls run on localhost. For the separate dashboard outside demo mode, configure `DEMO_MODE=false`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` (bcrypt) and `SECRET_KEY` in the backend environment.
+Studio controls run on localhost. The clip gallery at `/dashboard` uses the demo login `admin` / `admin`, which only works from this computer. To use your own login, configure `DEMO_MODE=false`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` (bcrypt) and `SECRET_KEY` in the backend environment.
 
 ## Clipping mode (long video -> vertical shorts)
 
@@ -115,8 +115,11 @@ cuts them, reframes to 1080x1920 and writes the same `.json` sidecar.
 # talking-only video: loop a gameplay clip, muted, under the whole source
 .\.venv\Scripts\python.exe run.py clip --file "D:\talks\podcast.mp4" --channel your-channel --bottom "D:\broll\parkour.mp4"
 
-# blurred backdrop instead of cropping, and upload as private drafts
-.\.venv\Scripts\python.exe run.py clip --file "D:\vods\stream.mp4" --channel your-channel --layout pad --upload --privacy private
+# blurred backdrop instead of cropping
+.\.venv\Scripts\python.exe run.py clip --file "D:\vods\stream.mp4" --channel your-channel --layout pad
+
+# clips are never uploaded automatically: review one, then upload it as a private draft
+.\.venv\Scripts\python.exe run.py upload --file out\<clip>.mp4 --privacy private
 ```
 
 | Flag | Default | Meaning |
@@ -278,10 +281,14 @@ The whole video is transcribed once, and the LLM picks the moments from that tra
    ! no usable LLM moments; falling back to the loudness picker
    ```
 
-8. **Chat spikes (stub).** `clip.chat_spikes(source, duration)` is the interface for a chat-activity
-   signal: it returns `[(timestamp, score 0..1), ...]`. It returns `[]` for now (TODO: parse a chat
-   replay sitting next to the source and bucket it into ~10s bins). `combined_score` already accepts
-   the signal, so filling the stub in changes the ranking without touching the pipeline.
+8. **Chat spikes.** When a finished live stream was downloaded with its chat replay
+   (`<video>.live_chat.json`), `clip.chat_spikes(source, duration)` turns it into
+   `[(timestamp, score 0..1), ...]`. Busy moments then count towards the score above, and the
+   strongest peaks become candidates of their own. Without a replay it returns `[]`.
+
+In the web studio a batch always aims for the number of clips you asked for. The picked moments stay
+where they are and the free time between them is filled with its loudest sections. Videos shorter
+than 20s per requested clip get shorter clips.
 
 The planned moments are logged before rendering, with time, score and the LLM's reason:
 
@@ -435,6 +442,8 @@ videos may start private. That is normal - flip them public in YouTube Studio or
 | `run.py upload --file out/x.mp4 --dry-run` | shows what would be uploaded without sending anything |
 | `run.py fetch --url <link>` | downloads one video (1080p max), optionally `--clip`; `--channel <name>` is optional and only verifies the uploader |
 | `run.py fetch --url <finished-live-link>` | VOD of a finished live stream; downloads its chat replay and uses chat spikes as moment candidates (`--no-live-chat` disables) |
+| `run.py livehunt --url <live-link>` | watches a running stream's chat and clips the spikes; works while the stream is still live, for moments inside its rewind window (usually the last hour) |
+| `run.py cleanup` | lists downloaded videos that no clip in `out/` uses; `--delete` removes them |
 | `run.py ideas -n 10` | prints topic ideas (skips topics already used) |
 | `run.py make --topic "..."` | renders one video |
 | `run.py batch -n 3` | ideas -> videos, one after another |
@@ -532,7 +541,7 @@ blocked until you rerun). `run.py doctor --live` shows which models answer right
 
 **"Access blocked: <app> has not completed the Google verification process" (403).** The OAuth
 app is in Testing mode and your Google account is not a test user. Add it at
-https://console.cloud.google.com/auth/audience â†’ **Test users** â†’ **+ ADD USERS**, or click
+https://console.cloud.google.com/auth/audience → **Test users** → **+ ADD USERS**, or click
 **Publish app**. Then rerun the upload. `run.py` now also stops after 10 minutes instead of waiting
 forever, and says so.
 

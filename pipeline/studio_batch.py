@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import clip, fetch, templates
+from . import clip, fetch, livestream, templates
 from .config import Cfg, load_config
 from .util import log
 
@@ -20,22 +20,13 @@ def youtube_url(url):
 
 
 def record_live(meta, folder, seconds):
-    formats = [item for item in meta.get("formats", []) if item.get("url", "").startswith("https://")
-               and item.get("protocol") in ("m3u8", "m3u8_native")]
-    video = [f for f in formats if f.get("vcodec") not in ("none", None)]
-    combined = [f for f in video if f.get("acodec") not in ("none", None)]
-    audio = [f for f in formats if f.get("acodec") not in ("none", None) and f.get("vcodec") == "none"]
-    if not video or not (combined or audio):
-        raise ValueError("YouTube did not offer a playable live stream with audio. Try the replay when the stream ends.")
-    inputs = [min(combined or video, key=lambda item: abs((item.get("height") or 0) - 720))]
-    if not combined:
-        inputs.append(max(audio, key=lambda item: item.get("abr") or 0))
+    inputs = livestream.pick_formats(meta, max_height=720)
     dest = folder / "live-capture.mp4"
     log(f"Recording {seconds} seconds from the live stream")
     args = ["ffmpeg", "-nostdin", "-loglevel", "error"]
     for item in inputs:
         args.extend(["-rw_timeout", "30000000"])
-        headers = {**(meta.get("http_headers") or {}), **(item.get("http_headers") or {})}
+        headers = livestream.headers_for(meta, item)
         for key, option in (("User-Agent", "-user_agent"), ("Referer", "-referer")):
             if headers.get(key):
                 args.extend([option, headers[key]])
@@ -54,7 +45,12 @@ def record_live(meta, folder, seconds):
 def prepare(cfg, args):
     work = cfg.dir("paths.work", "work") / "studio-batches" / args.job
     work.mkdir(parents=True, exist_ok=True)
-    cfg = Cfg({**cfg.data, "studio": {"batch": args.job, "template": args.template}, "paths": {**cfg("paths", {}), "work": str(work)}})
+    # Each job renders in its own folder, but downloads and transcripts are shared
+    # so the same video is fetched and transcribed only once.
+    shared = cfg.dir("paths.work", "work")
+    cfg = Cfg({**cfg.data, "studio": {"batch": args.job, "template": args.template},
+               "paths": {**cfg("paths", {}), "work": str(work), "cache": str(shared / "cache"),
+                         "downloads": str(shared / "downloads")}})
     channel = args.channel
     if args.url:
         url = youtube_url(args.url)
@@ -64,7 +60,7 @@ def prepare(cfg, args):
             source = record_live(metadata, work, args.count * 60)
             channel = channel or metadata.get("channel") or metadata.get("uploader") or ""
         else:
-            info = fetch.fetch(cfg, channel, url, metadata=metadata)
+            info = fetch.fetch(cfg, channel, url, metadata=metadata, reuse=True)
             source, channel = Path(info["file"]), info["channel"]
     else:
         source = Path(args.file).expanduser().resolve()
@@ -74,7 +70,8 @@ def prepare(cfg, args):
     slot = duration / args.count
     if slot < 3:
         raise ValueError(f"This source is too short for {args.count} distinct clips of at least 3 seconds.")
-    min_len = min(20.0, slot)
+    # On a short source leave some slack, or no picked moment could ever fit.
+    min_len = 20.0 if slot >= 20 else max(3.0, slot * 0.6)
     max_len = max(min_len + 0.01, min(60.0, slot))
     results = clip.clip_video(source, cfg, channel=channel, count=args.count, source_url=args.url,
                               min_len=min_len, max_len=max_len,

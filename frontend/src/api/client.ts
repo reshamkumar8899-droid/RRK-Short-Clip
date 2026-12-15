@@ -1,14 +1,9 @@
 import type {
   Clip,
-  Dataset,
-  ExportedModel,
-  Model,
   StudioClip,
   StudioJob,
   StudioJobRequest,
   StudioOverview,
-  TrainingConfig,
-  TrainingJob,
 } from "../types";
 
 const BASE = import.meta.env.VITE_API_URL || "";
@@ -52,10 +47,6 @@ export async function login(
     throw new Error(body.detail || "Login failed");
   }
   return res.json();
-}
-
-export function fetchModels(): Promise<Model[]> {
-  return request("/api/models");
 }
 
 export function listClips(): Promise<Clip[]> {
@@ -174,61 +165,4 @@ export function listStudioJobs(): Promise<StudioJob[]> {
 
 export function getStudioJob(id: string): Promise<StudioJob> {
   return request(`/api/studio/jobs/${id}`);
-}
-
-export function listDatasets(): Promise<Dataset[]> {
-  return request("/api/datasets");
-}
-
-export async function uploadDataset(file: File): Promise<Dataset> {
-  const form = new FormData();
-  form.append("file", file);
-  const res = await fetch(`${BASE}/api/datasets/upload`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: form,
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: "Upload failed" }));
-    throw new Error(body.detail || "Upload failed");
-  }
-  return res.json();
-}
-
-export function startTraining(config: TrainingConfig): Promise<TrainingJob> {
-  return request("/api/training/start", {
-    method: "POST",
-    body: JSON.stringify(config),
-  });
-}
-
-export function getTrainingStatus(jobId: number): Promise<TrainingJob> {
-  return request(`/api/training/status/${jobId}`);
-}
-
-export function listJobs(): Promise<TrainingJob[]> {
-  return request("/api/training/jobs");
-}
-
-export function stopTraining(jobId: number): Promise<TrainingJob> {
-  return request(`/api/training/stop/${jobId}`, { method: "POST" });
-}
-
-export function listExports(): Promise<ExportedModel[]> {
-  return request("/api/exports");
-}
-
-export function deleteDataset(id: number): Promise<void> {
-  return request(`/api/datasets/${id}`, { method: "DELETE" });
-}
-
-export function createExport(body: {
-  training_job_id: number;
-  name: string;
-  format: string;
-}): Promise<ExportedModel> {
-  return request("/api/exports/create", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
 }

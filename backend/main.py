@@ -1,33 +1,17 @@
-from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from config import settings
-from db.database import create_db_and_tables, engine
-from routes import auth, clips, datasets, exports, models, platforms, studio, training
-from services.training_service import manager
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    create_db_and_tables()
-    Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
-    Path(settings.models_dir).mkdir(parents=True, exist_ok=True)
-    try:
-        yield
-    finally:
-        engine.dispose()
-
+from routes import auth, clips, platforms, studio
 
 app = FastAPI(
     title="RRK Clip Studio",
     version="1.0.0",
-    lifespan=lifespan,
     docs_url="/api/docs" if settings.demo_mode else None,
     redoc_url=None,
     openapi_url="/api/openapi.json" if settings.demo_mode else None,
@@ -39,9 +23,11 @@ origins = (
     else []
 )
 
+# The web app is served from this same address, so no other site needs access
+# unless ALLOWED_ORIGINS names it.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins or (["*"] if settings.demo_mode else []),
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Studio-Client"],
@@ -82,20 +68,6 @@ app.include_router(studio.router, prefix="/api")
 app.include_router(platforms.router, prefix="/api")
 app.include_router(auth.router, prefix="/api")
 app.include_router(clips.router, prefix="/api")
-app.include_router(models.router, prefix="/api")
-app.include_router(datasets.router, prefix="/api")
-app.include_router(training.router, prefix="/api")
-app.include_router(exports.router, prefix="/api")
-
-
-@app.websocket("/api/training/ws/{job_id}")
-async def training_ws(websocket: WebSocket, job_id: int):
-    await manager.connect(job_id, websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        manager.disconnect(job_id, websocket)
 
 
 @app.get("/api/health")

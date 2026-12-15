@@ -456,6 +456,27 @@ def _download(
     return files[0]
 
 
+def find_download(folder: Path, video_id: str) -> dict | None:
+    """The record of an earlier whole-video download, if its file is still there.
+
+    The record is written last, so its presence means the download completed.
+    """
+    if not video_id:
+        return None
+    for record in folder.glob("*.fetch.json"):
+        if not record.name.startswith(f"{video_id}-"):
+            continue
+        try:
+            info = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        # Next to the record, not the recorded path: the project may have moved.
+        video = record.with_name(record.name[: -len(".fetch.json")] + ".mp4")
+        if isinstance(info, dict) and info.get("start") is None and video.is_file():
+            return {**info, "file": str(video)}
+    return None
+
+
 # ------------------------------------------------------------------- public API
 
 
@@ -471,8 +492,12 @@ def fetch(
     cookies_from_browser: str | None = None,
     download_chat: bool | None = None,
     metadata: dict | None = None,
+    reuse: bool = False,
 ) -> dict:
-    """Download one video. Returns a dict describing what was saved."""
+    """Download one video. Returns a dict describing what was saved.
+
+    `reuse` returns an earlier complete download of the same video when there is one.
+    """
     from . import clip as clipmod
     from . import sources
 
@@ -540,7 +565,16 @@ def fetch(
         check_length(meta, limit)
 
     # 4. download
-    dest_dir = cfg.dir("paths.work", "work") / "downloads"
+    dest_dir = (
+        cfg.dir("paths.downloads", "work/downloads")
+        if cfg("paths.downloads", "")
+        else cfg.dir("paths.work", "work") / "downloads"
+    )
+    if reuse and not section:
+        earlier = find_download(dest_dir, str(meta.get("id") or ""))
+        if earlier:
+            log(f"already downloaded: {earlier['file']}")
+            return earlier
     path = _download(url, dest_dir, max_height, section, cookies)
     log(f"saved: {path}")
 

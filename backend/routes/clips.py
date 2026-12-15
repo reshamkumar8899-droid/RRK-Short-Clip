@@ -7,9 +7,15 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from config import settings
-from routes.auth import TokenUser, get_current_user
+from routes.auth import (
+    TokenUser,
+    create_clip_key,
+    get_current_user,
+    local_in_demo_mode,
+    valid_clip_key,
+)
 
-router = APIRouter(prefix="/clips", tags=["clips"])
+router = APIRouter(prefix="/clips", tags=["clips"], dependencies=[Depends(local_in_demo_mode)])
 
 
 class ClipOut(BaseModel):
@@ -52,7 +58,7 @@ def list_clips(_user: TokenUser = Depends(get_current_user)):
         clips.append(
             ClipOut(
                 filename=mp4.name,
-                url=f"/api/clips/{quote(mp4.name)}",
+                url=f"/api/clips/{quote(mp4.name)}?key={create_clip_key(mp4.name)}",
                 size=stat.st_size,
                 modified=stat.st_mtime,
                 title=str(meta.get("title") or mp4.stem),
@@ -66,7 +72,9 @@ def list_clips(_user: TokenUser = Depends(get_current_user)):
 
 
 @router.get("/{filename}")
-def get_clip(filename: str):
+def get_clip(filename: str, key: str = ""):
+    if not valid_clip_key(key, filename):
+        raise HTTPException(401, "open this clip from the gallery")
     directory = _clips_dir()
     candidate = (directory / filename).resolve()
     if directory not in candidate.parents:

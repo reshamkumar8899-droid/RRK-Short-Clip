@@ -9,6 +9,7 @@ from jose import JWTError, jwt
 from pydantic import BaseModel
 
 from config import settings
+from routes.local_access import check_local
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -52,6 +53,24 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> TokenUser:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid token")
 
 
+def local_in_demo_mode(request: Request) -> None:
+    """The demo password is public, so in demo mode only this computer is let in."""
+    if settings.demo_mode:
+        check_local(request)
+
+
+def create_clip_key(filename: str) -> str:
+    """A key for one clip file: a <video> tag cannot send the login header."""
+    return _create_token({"clip": filename})
+
+
+def valid_clip_key(key: str, filename: str) -> bool:
+    try:
+        return jwt.decode(key, settings.secret_key, algorithms=[ALGORITHM]).get("clip") == filename
+    except JWTError:
+        return False
+
+
 def _check_rate_limit(client_ip: str) -> None:
     now = time.monotonic()
     attempts = _login_attempts[client_ip]
@@ -66,8 +85,7 @@ def _check_rate_limit(client_ip: str) -> None:
 @router.post("/login", response_model=Token)
 async def login(request: Request, form: OAuth2PasswordRequestForm = Depends()):
     client_ip = request.client.host if request.client else "unknown"
-    if settings.demo_mode and client_ip not in {"127.0.0.1", "::1", "localhost"}:
-        raise HTTPException(403, "Demo login is available on localhost only.")
+    local_in_demo_mode(request)
     _check_rate_limit(client_ip)
 
     username = DEMO_USERNAME if settings.demo_mode else settings.admin_username

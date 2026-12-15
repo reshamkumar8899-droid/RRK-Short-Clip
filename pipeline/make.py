@@ -155,7 +155,8 @@ def make(
         "script_source": data["source"],
         "silent_scenes": silent_scenes,
     }
-    (out_dir / f"{slug}.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    sidecar = out_dir / f"{slug}.json"
+    sidecar.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Never publish a placeholder: offline scripts and silent voice tracks stay local.
     blockers = upload_guards.blockers_for(meta)
@@ -166,11 +167,25 @@ def make(
         warn(f"the video was kept locally: {final}")
         warn("rerun with --force-upload if you really want to publish it")
     elif do_upload:
+        from publishers import get_publisher
+
         from . import upload as uploadmod
 
         try:
-            video_id = uploadmod.upload(final, meta, cfg, privacy)
+            # --force-upload overrides the placeholder guard, never the daily limit.
+            ok, reason = get_publisher(cfg, "youtube").quota_ok()
+            if not ok:
+                raise RuntimeError(reason)
+            chosen = privacy or cfg("upload.privacy", "private")
+            video_id = uploadmod.upload(final, meta, cfg, chosen)
             meta["video_id"] = video_id
+            meta["url"] = f"https://youtube.com/shorts/{video_id}"
+            meta["privacy"] = chosen
+            meta["uploaded_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            state.record_upload("youtube", video_id, meta["url"], chosen)
+            sidecar.write_text(
+                json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
         except Exception as exc:  # noqa: BLE001 - never lose a finished render to an API error
             warn(f"upload failed: {exc}")
             warn(f"the video was kept locally: {final}")
