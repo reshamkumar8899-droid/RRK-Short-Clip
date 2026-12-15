@@ -133,6 +133,18 @@
                     "chat_bucket":  10,
                     "chat_window":  30
                 },
+    "auto":  {
+                 "videos_per_run":  2,
+                 "clips_per_video":  3,
+                 "template":  "creator-reel",
+                 "gameplay_only":  false,
+                 "min_minutes":  3,
+                 "max_age_days":  3,
+                 "live":  true,
+                 "live_minutes":  60,
+                 "live_moments":  3,
+                 "keep_days":  14
+             },
     "allowed_sources":  {
 
                         },

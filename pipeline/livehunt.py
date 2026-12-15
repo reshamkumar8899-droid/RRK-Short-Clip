@@ -38,6 +38,10 @@ DEFAULT_THRESHOLD = 3.0
 PAID_RATIO = 2.0 / 3.0
 MIN_SPACING = 60.0
 BASELINE_BUCKETS = 12
+# Watched time needed before "more than usual" means anything.
+WARMUP_BUCKETS = 3
+# An unattended hunt ignores smaller moments: in a quiet chat two messages are 10x.
+TIMED_MIN_MESSAGES = 5
 WINDOW_BEFORE = 30.0
 WINDOW_AFTER = 60.0
 # Once chat is flowing, a heartbeat proves the monitor is not frozen.
@@ -86,6 +90,7 @@ class SpikeDetector:
         self._weights: dict[int, float] = {}
         self._paid: set[int] = set()
         self._closed = 0
+        self._first: int | None = None
         self.last_time = max(
             (float(spike.get("time_seconds") or 0.0) for spike in self.spikes),
             default=0.0,
@@ -94,6 +99,7 @@ class SpikeDetector:
     def add(self, when: float, weight: float = 1.0, paid: bool = False) -> None:
         when = max(0.0, float(when))
         index = int(when // self.bucket)
+        self._first = index if self._first is None else min(self._first, index)
         self._counts[index] = self._counts.get(index, 0) + 1
         self._weights[index] = self._weights.get(index, 0.0) + float(weight)
         if paid or float(weight) > 1.0:
@@ -101,7 +107,11 @@ class SpikeDetector:
         self.last_time = max(self.last_time, when)
 
     def _baseline(self, index: int) -> float:
-        low = max(0, index - self.baseline_buckets)
+        # Nothing is known about the time before the first message: a hunt usually
+        # joins midway, and counting that time as silence makes every chat a spike.
+        low = max(self._first or 0, index - self.baseline_buckets)
+        if index - low < WARMUP_BUCKETS:
+            return 0.0
         values = [self._weights.get(bucket, 0.0) for bucket in range(low, index)]
         return sum(values) / len(values) if values else 0.0
 
@@ -391,6 +401,7 @@ def _monitor(
     cookies: str = "",
     meta: dict | None = None,
     stop_after: int = 0,
+    max_minutes: float = 0,
 ) -> str:
     """Stream the live chat until the stream ends. Returns 'ended' or 'stopped'."""
     try:
@@ -449,6 +460,10 @@ def _monitor(
                 if time.monotonic() - started >= next_progress:
                     log(f"chat active ({messages} messages)")
                     next_progress += CHAT_PROGRESS_NOTICE
+
+            if max_minutes and time.monotonic() - started >= max_minutes * 60:
+                log(f"watched for {max_minutes:g} minutes - stopping the hunt")
+                return "stopped"
 
             # Enough moments: stop watching and let the clip step take over.
             if limit and len(detector.spikes) >= limit:
@@ -538,6 +553,9 @@ def _clip_all(cfg, url: str, channel: str, spikes: list[dict], cookies: str = ""
             warn(f"could not clip the moment at {_hms(moment)}: {exc}")
             continue
         made += len(results)
+        # Recorded per moment, so a resumed hunt does not clip it a second time.
+        spike["source"] = str(path)
+        spike["clips"] = [str(item.get("file") or "") for item in results]
         log(f"made {len(results)} clip(s) from {_hms(moment)}")
     return made
 
@@ -582,6 +600,7 @@ def hunt(
     cookies_from_browser: str | None = None,
     stop_after: int = 0,
     top: int = 0,
+    max_minutes: float = 0,
 ) -> dict:
     """Watch one live stream and optionally clip its chat spikes."""
     url = str(url or "").strip()
@@ -607,6 +626,10 @@ def hunt(
     if session.spikes:
         log(f"resuming: {len(session.spikes)} moment(s) already found")
 
+    # A timed hunt returns to the same stream again and again. What an earlier one
+    # left behind is probably past the rewind window, so only new moments count.
+    skipped = {spike.get("time_seconds") for spike in session.spikes} if max_minutes else set()
+
     bucket = float(cfg("moments.chat_bucket", 10) or 10)
     detector = SpikeDetector(
         threshold=threshold,
@@ -615,7 +638,8 @@ def hunt(
     )
 
     try:
-        _monitor(url, detector, session.root, cookies, meta, stop_after)
+        limits = {"max_minutes": max_minutes} if max_minutes else {}
+        _monitor(url, detector, session.root, cookies, meta, stop_after, **limits)
     except KeyboardInterrupt:
         print()  # clean line after ^C
         warn("stopped - saving what was found")
@@ -635,8 +659,14 @@ def hunt(
             if not auto_clip:
                 auto_clip = _ask_yes("Download and clip these moments? (Y/N): ")
             if auto_clip:
-                chosen = top_spikes(session.spikes, top)
-                if len(chosen) < len(session.spikes):
+                unclipped = [
+                    spike for spike in session.spikes
+                    if not spike.get("clips")
+                    and spike.get("time_seconds") not in skipped
+                    and (not max_minutes or int(spike.get("message_count") or 0) >= TIMED_MIN_MESSAGES)
+                ]
+                chosen = top_spikes(unclipped, top)
+                if len(chosen) < len(unclipped):
                     log(f"keeping the top {len(chosen)} moment(s) by chat rate:")
                     for spike in chosen:
                         log(

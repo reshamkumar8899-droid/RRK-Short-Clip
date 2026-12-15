@@ -1425,6 +1425,19 @@ def check_live_window():
     return "pieces are timed by the wall clock, audio is found, too-old moments are refused"
 
 
+def check_livehunt_joins_midway():
+    from . import livehunt
+
+    # A steady chat, first seen two hours into the stream, is not a spike ...
+    steady = [(7200.0 + second, 1.0) for second in range(0, 300)]
+    assert livehunt.detect(steady) == [], livehunt.detect(steady)
+    # ... but a real burst after the join still is.
+    burst = sorted(steady + [(7400.0 + i / 10, 1.0) for i in range(90)])
+    found = livehunt.detect(burst)
+    assert len(found) == 1 and abs(found[0]["time_seconds"] - 7405.0) < 1, found
+    return "joining a running stream does not invent a spike"
+
+
 def check_livehunt_clips_running_stream():
     from . import fetch, livehunt, livestream
 
@@ -1516,6 +1529,116 @@ def check_download_reuse_and_cleanup():
         except cleanup.CleanupError:
             pass
     return "a finished download is reused; cleanup lists only old files no clip uses"
+
+
+def _auto_cfg(tmp, **auto_settings):
+    cfg = _queue_cfg(tmp, publish={"youtube": {"daily_limit": 6}})
+    cfg.data["auto"] = {"channels_file": str(Path(tmp) / "channels.txt"), "live": False, **auto_settings}
+    cfg.data["studio"] = {"youtube_account": str(Path(tmp) / "account.json")}
+    return cfg
+
+
+def check_auto_channels():
+    from . import auto
+
+    home = "https://www.youtube.com/"
+    for text in ("@Some.Name", "Some.Name", home + "@Some.Name/streams?x=1", "youtube.com/@Some.Name/"):
+        assert auto.channel_url(text) == home + "@Some.Name", text
+    for text in (home + "watch?v=abcdefghijk", "https://example.com/@name", ""):
+        try:
+            auto.channel_url(text)
+            raise AssertionError(f"{text!r} is not a channel")
+        except auto.AutoError:
+            pass
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _auto_cfg(tmp)
+        auto.add_channel(cfg, "@one")
+        auto.add_channel(cfg, "@ONE")
+        auto.add_channel(cfg, "@two")
+        assert auto.read_channels(cfg) == [home + "@one", home + "@two"]
+        assert auto.remove_channel(cfg, "@one") and not auto.remove_channel(cfg, "@one")
+        assert auto.read_channels(cfg) == [home + "@two"]
+        assert (Path(tmp) / "channels.txt").read_text(encoding="utf-8").startswith("# Channels")
+    return "channel links are normalised; the list is edited without losing its comments"
+
+
+def check_auto_discovers_new():
+    from . import auto
+
+    def row(name, status=None, duration=900):
+        return {"id": name, "title": name, "duration": duration, "live_status": status}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        memory = auto.Memory(_auto_cfg(tmp))
+        new = lambda: {v for v, e in memory.videos.items() if e["status"] == "new"}  # noqa: E731
+        see = lambda *tabs: auto.discover(memory, "https://x/@c", list(tabs), auto.DEFAULTS)  # noqa: E731
+        live = see([row("tiny", duration=30), row("v2"), row("v1")], [row("l1", "is_live"), row("s1", "was_live")])
+        assert live == ["l1"] and new() == {"v2"}, (live, memory.videos)
+        # v3 is new, v0 only moved into view, and the stream has finished.
+        live = see([row("v3"), row("v2"), row("v1"), row("v0")], [row("l1", "was_live"), row("s1", "was_live")])
+        assert live == [] and new() == {"v3", "v2", "l1"}, (live, memory.videos)
+    return "a new channel starts with one video; later only new ones and finished streams"
+
+
+def check_auto_run():
+    from unittest.mock import patch
+
+    from . import auto, fetch, state, studio_publish
+
+    sent = []
+
+    def publish(cfg, platform, body, action="publish"):
+        if action == "status":
+            return {"pending": False}
+        if len(sent) == 1 and not down:
+            down.append(1)
+            raise ConnectionError("offline")
+        sent.append(body)
+        return {"studio_url": "u"}
+
+    down: list = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _auto_cfg(tmp)
+        auto.add_channel(cfg, "@one")
+
+        def clip_video(path, cfg, channel="", count=0, source_url=""):
+            made = []
+            for number in range(count):
+                video = root / f"c{number}.mp4"
+                video.write_bytes(b"x")
+                video.with_suffix(".json").write_text('{"title": "T", "duration": 20}', encoding="utf-8")
+                made.append({"file": str(video)})
+            return made
+
+        info = {"file": str(root / "src.mp4"), "channel": "c", "fetched_at": "2000-01-01T00:00:00+00:00"}
+        rows = {"videos": [{"id": "v1", "title": "v1", "duration": 900}], "streams": []}
+        with patch.object(state, "STATE_FILE", root / "state.json"), \
+                patch.object(auto, "list_tab", side_effect=lambda url, tab, cookies="": rows[tab]), \
+                patch.object(fetch, "fetch", return_value=info), \
+                patch.object(clip, "clip_video", side_effect=clip_video) as clipped, \
+                patch.object(studio_publish, "publish", side_effect=publish):
+            first = auto.run(cfg)
+            assert first["made"] == 3 and first["waiting"] == 3, first
+            assert "not connected" in first["problems"][0], first
+            (root / "account.json").write_text('{"id": "a"}', encoding="utf-8")
+            second = auto.run(cfg)
+            assert second["uploaded"] == 1 and second["waiting"] == 2, second
+            assert "could not be reached" in second["problems"][0], second
+            third = auto.run(cfg)
+            fourth = auto.run(cfg)
+        assert third["uploaded"] == 2 and third["waiting"] == 0, third
+        assert fourth["made"] == fourth["uploaded"] == 0 and clipped.call_count == 1, fourth
+        assert {body["privacy"] for body in sent} == {"private"} and len(sent) == 3, sent
+        assert not auto.Memory(cfg).downloads, "a download that was already there is never tidied up"
+
+        with auto.single_run(cfg):
+            try:
+                auto.run(cfg)
+                raise AssertionError("two runs at once must be refused")
+            except auto.AutoError:
+                pass
+    return "each video is clipped once; clips upload as private and survive an outage"
 
 
 def check_chat_moments():
@@ -4935,9 +5058,13 @@ CHECKS: list[tuple[str, object]] = [
     ("chat replay json lines", check_livechat_json_lines),
     ("studio keeps picked moments", check_fill_moments),
     ("live stream window", check_live_window),
+    ("livehunt joins midway", check_livehunt_joins_midway),
     ("livehunt clips a running stream", check_livehunt_clips_running_stream),
     ("make upload is counted", check_make_upload_is_counted),
     ("download reuse and cleanup", check_download_reuse_and_cleanup),
+    ("auto channel list", check_auto_channels),
+    ("auto finds new videos", check_auto_discovers_new),
+    ("auto run", check_auto_run),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),
     ("script validation", check_script_validation),

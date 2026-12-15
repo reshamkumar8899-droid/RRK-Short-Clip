@@ -483,6 +483,39 @@ def cmd_fetch(cfg, args) -> int:
     return 0
 
 
+def cmd_auto(cfg, args) -> int:
+    from pipeline import auto, fetch
+
+    try:
+        if args.action == "run":
+            if args.background:
+                return auto.run_in_background(cfg)
+            auto.run(cfg)
+        elif args.action == "add":
+            print("added", auto.add_channel(cfg, args.channel))
+        elif args.action == "remove":
+            if not auto.remove_channel(cfg, args.channel):
+                warn("that channel is not in the list")
+                return 1
+            print("removed")
+        elif args.action == "on":
+            auto.turn_on(args.every, args.at)
+            auto.show_status(cfg)
+        elif args.action == "off":
+            print("schedule is off" if auto.turn_off() else "it was not on")
+        elif args.action == "menu":
+            auto.menu(cfg)
+        else:
+            auto.show_status(cfg)
+    except (auto.AutoError, fetch.FetchError) as exc:
+        warn(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        print("\nstopped")
+        return 1
+    return 0
+
+
 def cmd_cleanup(cfg, args) -> int:
     from pipeline import cleanup
 
@@ -568,6 +601,20 @@ def main(argv: list[str] | None = None) -> int:
                    help="show what would be uploaded without sending anything")
     p.add_argument("--again", action="store_true",
                    help="upload a second copy of a clip that was already uploaded")
+
+    p = sub.add_parser("auto", help="clip new videos from channels.txt and upload them as private")
+    asub = p.add_subparsers(dest="action", required=True)
+    asub.add_parser("status", help="schedule, channels and the last run")
+    asub.add_parser("menu", help="the same, as a simple menu")
+    ap = asub.add_parser("run", help="do one complete run now")
+    ap.add_argument("--background", action="store_true", help="no window, write to work/auto/auto.log")
+    for name in ("add", "remove"):
+        ap = asub.add_parser(name, help=f"{name} a channel")
+        ap.add_argument("channel", help="channel link or @name")
+    ap = asub.add_parser("on", help="run automatically with Windows Task Scheduler")
+    ap.add_argument("--every", type=int, default=12, metavar="HOURS")
+    ap.add_argument("--at", default="09:00", metavar="HH:MM", help="time of the first run of the day")
+    asub.add_parser("off", help="stop running automatically")
 
     p = sub.add_parser("cleanup", help="list downloaded videos that no clip uses any more")
     p.add_argument("--delete", action="store_true", help="delete them (default: only list)")
@@ -690,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         "trim": cmd_trim,
         "fetch": cmd_fetch,
         "cleanup": cmd_cleanup,
+        "auto": cmd_auto,
         "livehunt": cmd_livehunt,
         "template": cmd_template,
         "monetize": cmd_monetize,

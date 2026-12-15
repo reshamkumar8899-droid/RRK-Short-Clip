@@ -100,6 +100,35 @@ What the page does, against the same `out/` folder the CLI uses:
 
 Studio controls run on localhost. The clip gallery at `/dashboard` uses the demo login `admin` / `admin`, which only works from this computer. To use your own login, configure `DEMO_MODE=false`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` (bcrypt) and `SECRET_KEY` in the backend environment.
 
+## Automatic mode
+
+Double-click **`Auto Clips.bat`**, add channels, and turn the schedule on. Every 12 hours Windows
+then starts one run, with no window:
+
+1. it reads each channel in `channels.txt` (one link or `@name` per line);
+2. if a channel is live, it watches the chat for up to an hour and clips the strongest moments;
+3. it clips new videos and finished streams. A newly added channel starts with its latest video only;
+4. it uploads every clip to YouTube as **private** and shows a notification. Review each clip and make
+   it public yourself, in YouTube Studio or Web Studio.
+
+Connect YouTube once in **Web Studio -> Publish a clip**. Until then clips are still made and wait.
+While the Google app is in *Testing* mode that sign-in expires after 7 days, so publish the app on the
+[Audience page](https://console.cloud.google.com/auth/audience) to keep it working unattended.
+
+| Command | What it does |
+|---|---|
+| `run.py auto add @name` / `remove @name` | edit the channel list |
+| `run.py auto on` / `off` | start or stop the schedule (`--every 12 --at 09:00`) |
+| `run.py auto run` | one run right now |
+| `run.py auto status` | channels, next run, last result, waiting clips |
+
+The `auto` section of `config.json` sets the limits. A run stops making clips once the daily YouTube
+limit (`publish.youtube.daily_limit`, 6) is covered. Source videos this mode downloaded are deleted
+after `keep_days` (14; `0` keeps them), and their clips can no longer be re-cut after that. The PC must
+be on; a run missed while it was off or asleep starts when it is back. The log is `work/auto/auto.log`.
+
+Only list channels you own or have permission to clip.
+
 ## Clipping mode (long video -> vertical shorts)
 
 The second mode: give it a video you own or have permission to use, and it finds the loud moments,

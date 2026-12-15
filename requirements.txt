@@ -10,6 +10,6 @@ faster-whisper>=1.0.0
 # YouTube link ingestion for Studio batches
 yt-dlp>=2026.8.0
 
-# optional, only for run.py livehunt (live chat monitoring):
-# pytchat>=0.5.5
+# live chat monitoring for run.py livehunt and run.py auto
+pytchat>=0.5.5
 
