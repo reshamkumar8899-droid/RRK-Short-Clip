@@ -491,6 +491,8 @@ def cmd_auto(cfg, args) -> int:
             if args.background:
                 return auto.run_in_background(cfg)
             auto.run(cfg)
+        elif args.action == "link":
+            auto.clip_now(cfg, args.url)
         elif args.action == "add":
             print("added", auto.add_channel(cfg, args.channel))
         elif args.action == "remove":
@@ -608,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
     asub.add_parser("menu", help="the same, as a simple menu")
     ap = asub.add_parser("run", help="do one complete run now")
     ap.add_argument("--background", action="store_true", help="no window, write to work/auto/auto.log")
+    ap = asub.add_parser("link", help="clip one or more video links now and upload them as private")
+    ap.add_argument("url", nargs="+", help="video link, in quotes")
     for name in ("add", "remove"):
         ap = asub.add_parser(name, help=f"{name} a channel")
         ap.add_argument("channel", help="channel link or @name")

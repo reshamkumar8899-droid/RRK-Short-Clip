@@ -3,10 +3,11 @@
 One run does this, in order:
 
 1. upload clips that an earlier run could not upload;
-2. look at every channel in `channels.txt`;
-3. hunt the chat of a channel that is live right now, for a limited time;
-4. clip videos and finished streams that appeared since the last run;
-5. upload each clip as private.
+2. clip the video links that were pasted by hand;
+3. look at every channel in `channels.txt`;
+4. hunt the chat of a channel that is live right now, for a limited time;
+5. clip videos and finished streams that appeared since the last run;
+6. upload each clip as private.
 
 Nothing here ever opens a browser, asks a question or publishes publicly: a run is
 started by Windows Task Scheduler with nobody watching. Anything that needs a
@@ -24,8 +25,9 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import cleanup, clip, fetch, livehunt, state as ledger, studio_publish, templates
+from . import cleanup, clip, fetch, livehunt, livestream, state as ledger, studio_publish, templates
 from .config import ROOT, Cfg
 from .util import log, warn
 
@@ -199,6 +201,86 @@ def single_run(cfg):
         except OSError:
             raise AutoError("an automatic run is already in progress") from None
         yield
+
+
+# ----------------------------------------------------------------- pasted links
+
+
+def read_link(text: str) -> tuple[str, str]:
+    """(key, url) of a pasted video link. YouTube links are reduced to the video."""
+    url = str(text or "").strip().strip("\"'<>")
+    if not re.match(r"https?://", url) and re.match(r"(www\.|m\.)?(youtube\.com|youtu\.be)/", url):
+        url = "https://" + url
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", url):
+        raise AutoError(f"{text!r} is not a link - copy the full https:// link of the video")
+    if re.search(r"(^|\.)(youtube\.com|youtu\.be)$", parts.hostname):
+        try:
+            video = livehunt.video_id(url)
+        except livehunt.HuntError:
+            raise AutoError(
+                "that YouTube link is not a single video. Open the video and copy its link "
+                "(a channel goes into the channel list instead)"
+            ) from None
+        return video, f"https://www.youtube.com/watch?v={video}"
+    return url, url
+
+
+def add_link(cfg, text: str) -> str:
+    """Put a link in the inbox. Separate from the state file, which a run may hold."""
+    _, url = read_link(text)
+    with (folder(cfg) / "links.txt").open("a", encoding="utf-8") as inbox:
+        inbox.write(url + "\n")
+    return url
+
+
+def take_links(cfg, memory: Memory) -> None:
+    """Move pasted links from the inbox into the queue."""
+    inbox = folder(cfg) / "links.txt"
+    taken = inbox.with_name("links.taken.txt")  # still there if a run was cut off
+    for _ in range(2):
+        if taken.exists():
+            for line in taken.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    _queue_link(memory, line)
+            memory.save()
+            taken.unlink()
+        if inbox.exists():
+            os.replace(inbox, taken)
+
+
+def _queue_link(memory: Memory, line: str) -> None:
+    key, url = read_link(line)
+    known = memory.videos.get(key, {})
+    if known.get("status") == "done":
+        log(f"already clipped, skipped: {known.get('title') or url}")
+        return
+    if known.get("asked") and known["status"] == "new":
+        return
+    memory.videos[key] = {
+        "status": "new", "asked": True, "title": known.get("title") or "", "url": url,
+        "found_at": time.time(), "tries": 0,
+    }
+
+
+def clip_link(cfg, memory: Memory, key: str, settings: dict, cookies: str) -> int:
+    """Clip a pasted link: a video, or the chat moments of a stream that is live."""
+    entry = memory.videos[key]
+    meta = None
+    # A failure is left to clip_video, which records it and counts the attempt.
+    with contextlib.suppress(fetch.FetchError):
+        meta = fetch._dump_metadata(entry["url"], cookies_from_browser=cookies)
+        entry["title"] = str(meta.get("title") or "")
+    if not (meta and livestream.is_live(meta) and "youtube.com/" in entry["url"]):
+        return clip_video(cfg, memory, key, settings, meta)
+    made = hunt_live(cfg, memory, key, settings)
+    if not made:
+        entry["tries"] += 1
+        entry["problem"] = "no busy chat moment was found while it was live"
+        if entry["tries"] >= MAX_TRIES:
+            entry["status"] = "failed"
+        memory.save()
+    return made
 
 
 # ------------------------------------------------------------------- discovering
@@ -377,7 +459,7 @@ def budget(cfg, memory: Memory) -> int:
     return max(0, limit - ledger.uploads_today("youtube") - len(memory.waiting()))
 
 
-def clip_video(cfg, memory: Memory, video: str, settings: dict) -> int:
+def clip_video(cfg, memory: Memory, video: str, settings: dict, meta: dict | None = None) -> int:
     entry = memory.videos[video]
     entry["tries"] = entry.get("tries", 0) + 1
     memory.save()
@@ -385,7 +467,7 @@ def clip_video(cfg, memory: Memory, video: str, settings: dict) -> int:
     log(f"=== {entry['title'] or video} ===")
     began = datetime.now(timezone.utc).replace(microsecond=0)
     try:
-        info = fetch.fetch(cfg, "", entry["url"], reuse=True)
+        info = fetch.fetch(cfg, "", entry["url"], metadata=meta, reuse=True)
         if datetime.fromisoformat(info["fetched_at"]) >= began:
             # Only what this mode downloaded itself is tidied up later.
             memory.downloads[info["file"]] = time.time()
@@ -462,21 +544,35 @@ def settings_for(cfg) -> dict:
     return chosen
 
 
-def run(cfg) -> dict:
+def run(cfg, links_only: bool = False) -> dict:
     """One complete automatic run. Returns a summary."""
     settings = settings_for(cfg)
     with single_run(cfg):
         memory = Memory(cfg)
-        channels = read_channels(cfg)
+        channels = [] if links_only else read_channels(cfg)
         uploaded_before = sum(item["status"] == "uploaded" for item in memory.clips)
         problems: list[str] = []
         made = 0
 
         stopped = upload_waiting(cfg, memory)
-        if not channels:
-            problems.append(f"no channels yet - add some to {channels_path(cfg)}")
-
         cookies = fetch.cookies_setting(cfg, None)
+
+        # Pasted links come first and are not held to videos_per_run or their age.
+        take_links(cfg, memory)
+        asked = [key for key, entry in memory.videos.items()
+                 if entry.get("asked") and entry["status"] == "new"]
+        if not channels and not asked and not links_only:
+            problems.append("nothing to do: paste a video link or add a channel in Auto Clips.bat")
+        for number, key in enumerate(asked):
+            if budget(cfg, memory) <= 0:
+                problems.append(f"{len(asked) - number} pasted link(s) wait: the daily upload limit "
+                                "is covered by clips that are already made")
+                break
+            made += clip_link(cfg, memory, key, settings, cookies)
+            if memory.videos[key].get("problem"):
+                problems.append(f"{memory.videos[key]['title'] or key}: {memory.videos[key]['problem']}")
+            stopped = upload_waiting(cfg, memory) or stopped
+
         live: list[str] = []
         for url in channels:
             tabs = [list_tab(url, tab, cookies) for tab in ("videos", "streams")]
@@ -499,7 +595,7 @@ def run(cfg) -> dict:
         oldest = time.time() - settings["max_age_days"] * 86400
         queue = []
         for video, entry in memory.videos.items():
-            if entry["status"] != "new":
+            if entry["status"] != "new" or entry.get("asked"):
                 continue
             if entry["found_at"] < oldest:
                 entry["status"] = "expired"
@@ -656,8 +752,25 @@ def show_status(cfg) -> None:
         print(f"last run : {last['at'].replace('T', ' ')} - {last['made']} made, {last['uploaded']} uploaded")
         for problem in last["problems"]:
             print(f"           ! {problem}")
+    links = sum(bool(e.get("asked")) and e["status"] == "new" for e in memory.videos.values())
+    inbox = folder(cfg) / "links.txt"
+    if inbox.exists():
+        links += len(inbox.read_text(encoding="utf-8").split())
+    print(f"links    : {links} waiting")
     print(f"waiting  : {len(memory.waiting())} clip(s) to upload")
     print(f"log      : {folder(cfg) / 'auto.log'}")
+
+
+def clip_now(cfg, texts: list[str]) -> None:
+    """Queue pasted links and work on them right away."""
+    for text in texts:
+        print("queued", add_link(cfg, text))
+    try:
+        run(cfg, links_only=True)
+    except AutoError as exc:
+        if "already in progress" not in str(exc):
+            raise
+        print("another run is busy right now; the link is clipped in the next run")
 
 
 def menu(cfg) -> None:
@@ -665,11 +778,14 @@ def menu(cfg) -> None:
     while True:
         print("\n=== Shorts Studio - automatic clips ===\n")
         show_status(cfg)
-        print("\n1  add a channel\n2  remove a channel\n3  run now\n"
+        print("\nPaste a video link to clip it now, or choose:\n\n"
+              "1  add a channel\n2  remove a channel\n3  run now\n"
               "4  turn the schedule on (every 12 hours)\n5  turn the schedule off\n0  exit")
         choice = input("\n> ").strip()
         try:
-            if choice == "1":
+            if "." in choice or "/" in choice:
+                clip_now(cfg, choice.split())
+            elif choice == "1":
                 print("added", add_channel(cfg, input("channel link or @name: ")))
             elif choice == "2":
                 print("removed" if remove_channel(cfg, input("channel link or @name: ")) else "not in the list")

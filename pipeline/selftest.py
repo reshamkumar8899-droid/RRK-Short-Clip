@@ -1641,6 +1641,49 @@ def check_auto_run():
     return "each video is clipped once; clips upload as private and survive an outage"
 
 
+def check_auto_links():
+    from unittest.mock import patch
+
+    from . import auto, fetch, state
+
+    watch = "https://www.youtube.com/watch?v=abcdefghijk"
+    for text in (watch + "&list=PL1&t=5s", "https://youtu.be/abcdefghijk?si=x", "youtube.com/shorts/abcdefghijk"):
+        assert auto.read_link(text) == ("abcdefghijk", watch), text
+    assert auto.read_link("https://example.com/v/1")[1] == "https://example.com/v/1"
+    for text in ("hello", "--exec x", "https://www.youtube.com/@name", "file:///c:/x", "https://a.b/ --x"):
+        try:
+            auto.read_link(text)
+            raise AssertionError(f"{text!r} is not a video link")
+        except auto.AutoError:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _auto_cfg(tmp, max_age_days=0, videos_per_run=0)
+        info = {"file": str(root / "src.mp4"), "channel": "c", "fetched_at": "2000-01-01T00:00:00+00:00"}
+        metas = {"title": "T", "duration": 900}
+        with patch.object(state, "STATE_FILE", root / "state.json"), \
+                patch.object(fetch, "_dump_metadata", return_value=metas), \
+                patch.object(fetch, "fetch", side_effect=[fetch.FetchError("private video"), info]) as got, \
+                patch.object(clip, "clip_video", return_value=[{"file": str(root / "c.mp4")}]) as clipped:
+            auto.add_link(cfg, watch)
+            failed = auto.run(cfg, links_only=True)
+            assert failed["made"] == 0 and "private video" in failed["problems"][0], failed
+            # Kept, so the next run tries again - and only until it worked.
+            assert auto.run(cfg)["made"] == 1
+            auto.add_link(cfg, "https://youtu.be/abcdefghijk")
+            assert auto.run(cfg)["made"] == 0 and got.call_count == 2 and clipped.call_count == 1
+            # The limit is covered by clips that still wait: the link is kept.
+            memory = auto.Memory(cfg)
+            memory.add_clips(["x.mp4"] * 6)
+            memory.save()
+            auto.add_link(cfg, "https://youtu.be/bbbbbbbbbbb")
+            full = auto.run(cfg, links_only=True)
+        assert full["made"] == 0 and "wait" in full["problems"][0], full
+        assert auto.Memory(cfg).videos["bbbbbbbbbbb"]["status"] == "new"
+    return "a pasted link is clipped once, retried after a failure, and never lost"
+
+
 def check_chat_moments():
     spikes = [(50.0, 0.2), (100.0, 1.0)]
     series = [(float(t), -30.0) for t in range(0, 201)]
@@ -5065,6 +5108,7 @@ CHECKS: list[tuple[str, object]] = [
     ("auto channel list", check_auto_channels),
     ("auto finds new videos", check_auto_discovers_new),
     ("auto run", check_auto_run),
+    ("auto pasted links", check_auto_links),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),
     ("script validation", check_script_validation),

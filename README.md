@@ -102,8 +102,12 @@ Studio controls run on localhost. The clip gallery at `/dashboard` uses the demo
 
 ## Automatic mode
 
-Double-click **`Auto Clips.bat`**, add channels, and turn the schedule on. Every 12 hours Windows
-then starts one run, with no window:
+Double-click **`Auto Clips.bat`** and **paste a video link**: the video is downloaded, clipped, and the
+clips are uploaded as private, with nothing else to click. Several links can be pasted at once,
+separated by spaces. A link that cannot be finished now is tried again by the schedule.
+
+To have new videos found for you, add channels and turn the schedule on. Every 12 hours Windows then
+starts one run, with no window:
 
 1. it reads each channel in `channels.txt` (one link or `@name` per line);
 2. if a channel is live, it watches the chat for up to an hour and clips the strongest moments;
@@ -117,6 +121,7 @@ While the Google app is in *Testing* mode that sign-in expires after 7 days, so 
 
 | Command | What it does |
 |---|---|
+| `run.py auto link "<video link>"` | clip that video now |
 | `run.py auto add @name` / `remove @name` | edit the channel list |
 | `run.py auto on` / `off` | start or stop the schedule (`--every 12 --at 09:00`) |
 | `run.py auto run` | one run right now |
@@ -127,7 +132,7 @@ limit (`publish.youtube.daily_limit`, 6) is covered. Source videos this mode dow
 after `keep_days` (14; `0` keeps them), and their clips can no longer be re-cut after that. The PC must
 be on; a run missed while it was off or asleep starts when it is back. The log is `work/auto/auto.log`.
 
-Only list channels you own or have permission to clip.
+Only use videos and channels you own or have permission to clip.
 
 ## Clipping mode (long video -> vertical shorts)
 
