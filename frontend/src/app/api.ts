@@ -57,6 +57,9 @@ export async function signIn(address: string, password: string) {
   localStorage.setItem(TOKEN, (await res.json()).access_token);
 }
 
+/** On this PC the password is the built-in one and opens nothing from outside, so it is not asked. */
+export const onThisPc = () => !isNative() && ["localhost", "127.0.0.1"].includes(window.location.hostname);
+
 export async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
   const res = await reach(`${server()}/api/app${path}`, {
     method,

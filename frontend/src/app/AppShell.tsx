@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import toast from "react-hot-toast";
 import { Film, House, Loader2, Radio, Settings2, type LucideIcon } from "lucide-react";
-import { call, hasLogin, isNative, server, signIn, type Act, type Home } from "./api";
+import { call, hasLogin, isNative, onThisPc, server, signIn, type Act, type Home } from "./api";
 import HomeTab from "./HomeTab";
 import ClipsTab from "./ClipsTab";
 import AutoTab from "./AutoTab";
@@ -41,6 +41,13 @@ function SignIn({ onDone }: { onDone: () => void }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [trying, setTrying] = useState(onThisPc);
+
+  useEffect(() => {
+    // A server with its own password refuses this, and then the form is shown.
+    if (onThisPc()) signIn("", "admin").then(onDone, () => setTrying(false));
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -55,6 +62,8 @@ function SignIn({ onDone }: { onDone: () => void }) {
       setBusy(false);
     }
   }
+
+  if (trying) return <main className="app-signin"><Loader2 className="spin" aria-label="Opening" /></main>;
 
   return (
     <main className="app-signin">

@@ -57,7 +57,7 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
       </section>
 
       {isNative() && <p className="hint">Connected to {server().replace(/^https?:\/\//, "")}</p>}
-      <button className="app-btn" onClick={signOut}><LogOut size={17} /> Sign out</button>
+      {home?.schedule.managed && <button className="app-btn" onClick={signOut}><LogOut size={17} /> Sign out</button>}
     </>
   );
 }

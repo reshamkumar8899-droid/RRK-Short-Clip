@@ -107,7 +107,7 @@ become public. The source is `frontend/src/app`, its API is `backend/routes/mobi
 
 | Device | How |
 |---|---|
-| Windows | double-click **`RRK Clips.bat`** (password `admin`; it only opens on this PC) |
+| Windows | double-click **`RRK Clips.bat`** (no password; it only opens on this PC) |
 | Android | install `release/RRK-Clips.apk`, then enter the server address and password |
 | iPhone | open the server address in Safari, then Share -> *Add to Home Screen* |
 
