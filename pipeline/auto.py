@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cleanup, clip, fetch, livehunt, livestream, state as ledger, studio_publish, templates
+from . import cleanup, clip, fetch, livehunt, livestream, state as ledger, studio_publish, templates, vidiq
 from .config import ROOT, Cfg
 from .util import log, warn
 
@@ -743,6 +743,7 @@ def show_status(cfg) -> None:
     connected = studio_publish.account_path(cfg, "youtube").is_file()
     print(f"schedule : {'on, next run ' + upcoming if upcoming else 'off'}")
     print(f"YouTube  : {'connected' if connected else 'NOT connected - connect it in Web Studio'}")
+    print(f"vidIQ    : {'connected' if vidiq.key() else 'not connected - titles come from the AI only'}")
     channels = read_channels(cfg)
     print(f"channels : {len(channels) or 'none yet'}")
     for url in channels:
@@ -773,6 +774,15 @@ def clip_now(cfg, texts: list[str]) -> None:
         print("another run is busy right now; the link is clipped in the next run")
 
 
+def connect_vidiq(api_key: str = "") -> None:
+    """Ask for a vidIQ key, try it and keep it."""
+    if not api_key:
+        print("In your browser open app.vidiq.com > Account Settings > MCP, create an API key and copy it.")
+        api_key = input("paste the key here: ")
+    left = vidiq.connect(api_key)
+    print("vidIQ is connected" + (f", {left}" if left else "") + ". Each clip uses about 10 credits.")
+
+
 def menu(cfg) -> None:
     """The double-click menu (Auto Clips.bat)."""
     while True:
@@ -780,7 +790,8 @@ def menu(cfg) -> None:
         show_status(cfg)
         print("\nPaste a video link to clip it now, or choose:\n\n"
               "1  add a channel\n2  remove a channel\n3  run now\n"
-              "4  turn the schedule on (every 12 hours)\n5  turn the schedule off\n0  exit")
+              "4  turn the schedule on (every 12 hours)\n5  turn the schedule off\n"
+              "6  connect vidIQ (titles, tags and hashtags)\n0  exit")
         choice = input("\n> ").strip()
         try:
             if "." in choice or "/" in choice:
@@ -795,7 +806,9 @@ def menu(cfg) -> None:
                 turn_on()
             elif choice == "5":
                 print("schedule is off" if turn_off() else "it was not on")
+            elif choice == "6":
+                connect_vidiq()
             elif choice == "0":
                 return
-        except (AutoError, fetch.FetchError) as exc:
+        except (AutoError, fetch.FetchError, vidiq.VidiqError) as exc:
             warn(str(exc))

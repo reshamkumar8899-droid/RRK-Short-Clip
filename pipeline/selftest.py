@@ -1684,6 +1684,81 @@ def check_auto_links():
     return "a pasted link is clipped once, retried after a failure, and never lost"
 
 
+def check_vidiq():
+    from unittest.mock import patch
+
+    from . import vidiq
+
+    calls: list = []
+    schema = {"properties": {"keyword": {}, "mode": {}, "title": {}, "description": {}}}
+    tools = [{"name": n, "inputSchema": schema} for n in (vidiq.KEYWORDS, vidiq.TITLES)]
+    answers = {
+        vidiq.KEYWORDS: {"keyword": "gta 6", "overallScore": 50,
+                         "relatedKeywords": [{"keyword": "GTA 6 Police", "overallScore": 80}]},
+        vidiq.TITLES: {"titles": [{"title": "I Won $1,000,000", "score": 99},
+                                  {"title": "The Police <Never> Saw It", "score": 70},
+                                  {"title": "Police Chase", "score": 40}]},
+    }
+
+    class Reply:
+        ok, status_code = True, 200
+
+        def __init__(self, body, stream=False):
+            text = json.dumps(body)
+            # Titles come as an event stream, the rest as plain JSON: both are allowed.
+            self.headers = {"Content-Type": "text/event-stream" if stream else "application/json"}
+            self.content = (f"event: message\r\ndata: {text}\r\n\r\n" if stream else text).encode()
+
+    def post(self, url, json=None, timeout=None, allow_redirects=True):
+        assert url == vidiq.ENDPOINT and self.headers["Authorization"] == "Bearer test-key-123", url
+        method, name = json["method"], (json.get("params") or {}).get("name")
+        if method.startswith("notifications/"):
+            return Reply({})
+        result = {"initialize": {"protocolVersion": "2025-06-18"}, "tools/list": {"tools": tools}}.get(method)
+        if method == "tools/call":
+            calls.append(name)
+            if refuse:
+                refused = Reply({})
+                refused.ok, refused.status_code = False, 401
+                return refused
+            result = {"content": [{"type": "text", "text": dumps(answers[name])}]}
+        return Reply({"jsonrpc": "2.0", "id": json["id"], "result": result}, name == vidiq.TITLES)
+
+    dumps, refuse = json.dumps, []
+    draft = {"title": "Draft", "description": "Draft text. #Shorts", "tags": ["a"], "keyword": "gta 6"}
+    final = {"true_titles": [2, 3], "description": "A chase. #x", "hashtags": ["#GTA6", "gta 6", "shorts"],
+             "tags": ["GTA 6 Police", "gta 6 police", "chase"]}
+    words = [{"word": "police", "start": 0.0, "end": 1.0}]
+    cfg = _Cfg({})
+    build = lambda: clip.build_meta(Path("v.mp4"), 1, words, cfg, 30.0, credit="@c")  # noqa: E731
+    with patch.dict(os.environ, {vidiq.KEY_NAME: "test-key-123"}), \
+            patch.object(vidiq, "_off", ""), \
+            patch.object(vidiq.requests.Session, "post", post), \
+            patch.object(llm, "available", return_value=True), \
+            patch.object(llm, "chat_json", side_effect=lambda p, c, max_tokens=0: final if "true_titles" in p else draft):
+        meta = build()
+        # The best score is not true for the clip, so the best true one wins.
+        assert meta["title"] == "The Police Never Saw It", meta
+        assert meta["seo"]["title_score"] == 70 and meta["tags"] == ["gta 6 police", "chase"], meta
+        assert meta["description"].startswith("A chase.") and "#GTA6" in meta["description"], meta
+        assert "#Shorts" in meta["description"] and "Clip from @c" in meta["description"], meta
+        refuse.append(1)
+        calls.clear()
+        for _ in range(2):
+            assert build()["title"] == "Draft"
+        assert len(calls) == 1, "a refused key must not be tried again for every clip"
+    with patch.dict(os.environ, {vidiq.KEY_NAME: ""}):
+        assert vidiq.improve(draft, "x", "y", cfg) == {}
+    with tempfile.TemporaryDirectory() as tmp:
+        env = Path(tmp) / ".env"
+        env.write_text("A=1\nVIDIQ_API_KEY=old\n", encoding="utf-8")
+        refuse.clear()
+        with patch.dict(os.environ, {}), patch.object(vidiq.requests.Session, "post", post):
+            vidiq.connect("test-key-123", env)
+        assert env.read_text(encoding="utf-8") == "A=1\nVIDIQ_API_KEY=test-key-123\n"
+    return "the best true vidIQ title is used; without vidIQ the draft stays"
+
+
 def check_chat_moments():
     spikes = [(50.0, 0.2), (100.0, 1.0)]
     series = [(float(t), -30.0) for t in range(0, 201)]
@@ -5109,6 +5184,7 @@ CHECKS: list[tuple[str, object]] = [
     ("auto finds new videos", check_auto_discovers_new),
     ("auto run", check_auto_run),
     ("auto pasted links", check_auto_links),
+    ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),
     ("script validation", check_script_validation),

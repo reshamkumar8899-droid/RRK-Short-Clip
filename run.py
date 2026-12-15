@@ -484,13 +484,15 @@ def cmd_fetch(cfg, args) -> int:
 
 
 def cmd_auto(cfg, args) -> int:
-    from pipeline import auto, fetch
+    from pipeline import auto, fetch, vidiq
 
     try:
         if args.action == "run":
             if args.background:
                 return auto.run_in_background(cfg)
             auto.run(cfg)
+        elif args.action == "vidiq":
+            auto.connect_vidiq()
         elif args.action == "link":
             auto.clip_now(cfg, args.url)
         elif args.action == "add":
@@ -509,7 +511,7 @@ def cmd_auto(cfg, args) -> int:
             auto.menu(cfg)
         else:
             auto.show_status(cfg)
-    except (auto.AutoError, fetch.FetchError) as exc:
+    except (auto.AutoError, fetch.FetchError, vidiq.VidiqError) as exc:
         warn(str(exc))
         return 1
     except KeyboardInterrupt:
@@ -619,6 +621,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--every", type=int, default=12, metavar="HOURS")
     ap.add_argument("--at", default="09:00", metavar="HH:MM", help="time of the first run of the day")
     asub.add_parser("off", help="stop running automatically")
+    asub.add_parser("vidiq", help="connect vidIQ with an API key (titles, tags, hashtags)")
 
     p = sub.add_parser("cleanup", help="list downloaded videos that no clip uses any more")
     p.add_argument("--delete", action="store_true", help="delete them (default: only list)")

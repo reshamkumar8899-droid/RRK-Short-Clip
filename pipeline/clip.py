@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import captions, llm, sources
+from . import vidiq
 from .translit import apply_script
 from .util import ffmpeg, ffprobe_duration, log, slugify, warn
 
@@ -1960,17 +1961,27 @@ def build_meta(
             "show, and do not invent facts, numbers, names or promises.\n"
             "Return ONLY JSON: {\"title\": string (under 60 chars, curiosity driven, "
             "no emoji), \"description\": string (1-2 sentences then 3 hashtags then "
-            "\"#Shorts\"), \"tags\": array of 8-12 lowercase keywords}."
+            "\"#Shorts\"), \"tags\": array of 8-12 lowercase keywords, \"keyword\": string (the "
+            "2-4 word phrase somebody would search on YouTube to find this clip)}."
         )
         try:
             data = llm.chat_json(prompt, cfg, max_tokens=2000)
             description = str(data.get("description", "")).strip()
             if "#shorts" not in description.lower():
                 description = (description + "\n\n#Shorts").strip()
-            return {
+            draft = {
                 "title": str(data.get("title") or fallback_title)[:100].strip(),
-                "description": with_credit(description),
+                "description": description,
                 "tags": [str(t).strip().lower() for t in (data.get("tags") or []) if str(t).strip()][:14],
+            }
+            try:
+                seed = str(data.get("keyword") or "").strip() or draft["title"]
+                draft.update(vidiq.improve(draft, seed[:80], transcript, cfg))
+            except Exception as exc:  # noqa: BLE001 - the draft is good enough to publish
+                warn(f"vidIQ step failed ({exc}); using the normal title and tags")
+            return {
+                **draft,
+                "description": with_credit(draft["description"]),
                 "transcript": transcript[:2000],
                 "credit": credit,
                 "source_url": source_url,

@@ -119,8 +119,17 @@ Connect YouTube once in **Web Studio -> Publish a clip**. Until then clips are s
 While the Google app is in *Testing* mode that sign-in expires after 7 days, so publish the app on the
 [Audience page](https://console.cloud.google.com/auth/audience) to keep it working unattended.
 
+**vidIQ titles.** The vidIQ browser extension cannot run unattended, so the clips use vidIQ's own service
+for programs instead. Choose `6` in `Auto Clips.bat` and paste an API key from *app.vidiq.com > Account
+Settings > MCP*. Every new clip then gets the best-scored vidIQ title that is true for the clip, plus a
+description, hashtags and tags built on vidIQ's search keywords. It sends vidIQ the draft title,
+description and search phrase, and uses about 10 of your vidIQ credits per clip. Without a key, or when
+the credits are used up, the normal AI text is used. `"vidiq": {"enabled": false}` in `config.json`
+turns it off.
+
 | Command | What it does |
 |---|---|
+| `run.py auto vidiq` | connect vidIQ |
 | `run.py auto link "<video link>"` | clip that video now |
 | `run.py auto add @name` / `remove @name` | edit the channel list |
 | `run.py auto on` / `off` | start or stop the schedule (`--every 12 --at 09:00`) |
