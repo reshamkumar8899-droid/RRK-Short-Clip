@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import toast from "react-hot-toast";
-import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Loader2, Lock, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Loader2, Lock, Scissors, Trash2 } from "lucide-react";
+import ClipEditor from "./ClipEditor";
 import { call, mediaUrl, type AppClip, type ClipState, type Home } from "./api";
 
 const LABEL: Record<ClipState, string> = {
@@ -84,7 +85,7 @@ export default function ClipsTab({ home, openHome }: { home: Home | null; openHo
       )}
 
       {current && (
-        <Detail key={current.filename} clip={current} youtube={home?.youtube?.name} close={() => setOpen("")}
+        <Detail key={current.filename} clip={current} youtube={home?.youtube?.name} close={() => setOpen("")} openOther={setOpen}
           changed={load} />
       )}
     </>
@@ -96,11 +97,14 @@ interface DetailProps {
   youtube?: string;
   close: () => void;
   changed: () => Promise<void>;
+  /** Opens another clip, such as the new version the editor just made. */
+  openOther?: (filename: string) => void;
 }
 
 const back = () => window.history.back();
 
-function Detail({ clip, youtube, close, changed }: DetailProps) {
+function Detail({ clip, youtube, close, changed, openOther }: DetailProps) {
+  const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(clip.title);
   const [description, setDescription] = useState(clip.description);
   const [busy, setBusy] = useState("");
@@ -197,6 +201,9 @@ function Detail({ clip, youtube, close, changed }: DetailProps) {
           )}
           {!confirm && (
             <div className="app-actions">
+              <button className="app-btn edit-clip" disabled={Boolean(busy)} onClick={() => setEditing(true)}>
+                <Scissors size={18} /> Edit clip
+              </button>
               {clip.state !== "public" && (
                 <button className="app-btn primary" disabled={locked} onClick={() => setConfirm("public")}>
                   {busy === "public" ? <><Loader2 className="spin" size={18} /> Publishing…</> : <><Globe size={18} /> Make public</>}
@@ -231,6 +238,13 @@ function Detail({ clip, youtube, close, changed }: DetailProps) {
           )}
         </div>
       </div>
+      {editing && (
+        <ClipEditor filename={clip.filename} close={() => setEditing(false)}
+          exported={(file) => {
+            setEditing(false);
+            void changed().then(() => openOther?.(file));
+          }} />
+      )}
     </div>,
     document.body,
   );

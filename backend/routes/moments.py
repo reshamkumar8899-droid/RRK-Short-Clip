@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -74,6 +75,9 @@ def _job_view(job: dict) -> dict:
         lines = [LINE.sub("", line).strip() for line in job.get("log") or [] if line.strip()]
         lines = [line for line in lines if not line.startswith(("PROGRESS", "Traceback", "File "))]
         problem = (lines[-1] if lines else "It did not work.")[:300]
+    if job["kind"] == "edit" and job["status"] in ("queued", "running"):
+        elapsed = max(0.0, time.time() - float(job.get("started") or time.time()))
+        percent, stage = min(94, 4 + int(elapsed * 1.1)), "Exporting your clip"
     if job["status"] == "done":
         percent, stage = 100, "Done"
     return {

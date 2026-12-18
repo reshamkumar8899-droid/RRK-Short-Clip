@@ -13,3 +13,4 @@ yt-dlp>=2026.8.0
 # live chat monitoring for run.py livehunt and run.py auto
 pytchat>=0.5.5
 
+Pillow>=10.0

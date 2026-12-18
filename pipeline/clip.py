@@ -1810,8 +1810,14 @@ def render_clip(
     sfx_effects: list[dict] | None = None,
     cfg=None,
     lut: Path | None = None,
+    frame_image: Path | None = None,
+    stickers: list[dict] | None = None,
 ) -> None:
     """Encode one vertical clip from `source`.
+
+    `frame_image` is a full-size transparent PNG laid over the video under the
+    captions; `stickers` are images on top of everything, each with its own
+    box (x, y, w in output pixels) and time (from/to in clip seconds).
 
     Shared by `clip` and `rerender` on purpose: a rerender must produce exactly the
     same kind of file as the original, so both go through this one call.
@@ -1858,9 +1864,26 @@ def render_clip(
         graph = f"{graph};{wm_chain}"
         video_label = "[vwm]"
 
+    if frame_image is not None:
+        args += ["-loop", "1", "-i", str(Path(frame_image).resolve())]
+        graph = (f"{graph};[{next_input}:v]format=rgba[frm];"
+                 f"{video_label}[frm]overlay=0:0:shortest=1:format=auto[vfr]")
+        next_input += 1
+        video_label = "[vfr]"
+
     if subs is not None:
         graph = f"{graph};{video_label}ass={subs.name}[vcap]"
         video_label = "[vcap]"
+
+    for number, sticker in enumerate(stickers or []):
+        args += ["-loop", "1", "-i", str(Path(sticker["path"]).resolve())]
+        size = max(2, int(sticker["w"]))
+        start_at, end_at = float(sticker["from"]), float(sticker["to"])
+        graph = (f"{graph};[{next_input}:v]scale={size}:-1,format=rgba[stk{number}];"
+                 f"{video_label}[stk{number}]overlay={int(sticker['x'])}:{int(sticker['y'])}:shortest=1:"
+                 f"format=auto:enable='between(t,{start_at:.2f},{end_at:.2f})'[vst{number}]")
+        next_input += 1
+        video_label = f"[vst{number}]"
 
     # Sound effects are mixed under the voice; the voice itself is never scaled.
     audio_label = "0:a:0"

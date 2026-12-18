@@ -1642,6 +1642,46 @@ def check_auto_run():
     return "each video is clipped once; clips upload as private and survive an outage"
 
 
+def check_clip_editor():
+    """The editor refuses bad edits, and its frames, stickers and sounds are real files."""
+    import tempfile
+
+    from . import editor
+
+    good = {"start": 10, "end": 40, "layout": "full", "caption_style": "fire", "frame": "neon", "frame_color": "#ff2bd6",
+            "stickers": [{"emoji": "1f525", "x": 2, "y": -1, "size": 9, "from": 5, "to": 99}, {"emoji": "../../x"}],
+            "sounds": [{"sound": "boom", "at": 500}, {"sound": "nope"}]}
+    edit = editor.clean(good, editor.MAX_LENGTH, 600)
+    assert (edit["start"], edit["end"]) == (10, 40), edit
+    assert edit["stickers"] == [{"emoji": "1f525", "x": 1.0, "y": 0.0, "size": 0.6, "from": 5.0, "to": 30.0}], edit["stickers"]
+    assert edit["sounds"] == [{"sound": "boom", "at": 29.9, "volume": 0.6}], edit["sounds"]
+    for bad, words in (({**good, "end": 11}, "at least 3"), ({**good, "end": 400}, "3 minutes"),
+                       ({**good, "start": 590, "end": 700}, "outside"), ({**good, "layout": "split"}, "facecam"),
+                       ({**good, "layout": "spin"}, "layout")):
+        try:
+            editor.clean(bad, editor.MAX_LENGTH, 600)
+        except editor.EditError as exc:
+            assert words in str(exc), (words, str(exc))
+        else:
+            raise AssertionError(f"accepted a bad edit: {bad}")
+    look = editor.look(edit)
+    assert look["caption"]["spoken_color"] == "&H00006AFF", look["caption"]
+    assert editor.sticker_names() and len(editor.sticker_names()) >= 40, "the sticker pack is missing"
+    with tempfile.TemporaryDirectory() as folder:
+        for name in editor.FRAMES:
+            if name in ("none", "custom"):
+                continue
+            image = editor.frame_image(name, "#2f8bff")
+            assert image.size == (1080, 1920) and image.mode == "RGBA", name
+            alpha = image.getchannel("A")
+            assert alpha.getpixel((540, 960)) < 60, f"{name} covers the middle of the video"
+        sound = editor.sound_file("pop", Path(folder))
+        assert sound.stat().st_size > 10_000, sound
+        boxes = editor.sticker_overlays(edit)
+        assert boxes[0]["w"] == 648 and boxes[0]["x"] == 1080 - 324, boxes
+    return "bad trims, layouts and stickers are refused; 11 frames keep the middle clear; sounds are made"
+
+
 def check_heat_moments():
     """The heat graph blends the lanes it has and explains each moment."""
     from . import heat, scan
@@ -5270,6 +5310,7 @@ CHECKS: list[tuple[str, object]] = [
     ("auto pasted links", check_auto_links),
     ("auto youtube connection", check_auto_youtube),
     ("heat graph and moments", check_heat_moments),
+    ("clip editor", check_clip_editor),
     ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),

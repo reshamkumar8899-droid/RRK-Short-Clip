@@ -143,7 +143,7 @@ export type JobStatus = "queued" | "running" | "done" | "failed";
 
 export interface Job {
   id: string;
-  kind: "scan" | "make";
+  kind: "scan" | "make" | "edit";
   status: JobStatus;
   percent: number;
   stage: string;
@@ -204,4 +204,73 @@ export function clock(seconds: number | null | undefined): string {
   const minutes = Math.floor((whole % 3600) / 60);
   const rest = String(whole % 60).padStart(2, "0");
   return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
+}
+
+export type LayoutId = "full" | "split" | "card" | "bubble" | "fit";
+
+export interface StickerPlace {
+  emoji: string;
+  x: number;
+  y: number;
+  size: number;
+  from: number;
+  to: number;
+}
+
+export interface SoundPlace {
+  sound: string;
+  at: number;
+  volume: number;
+}
+
+export interface Edit {
+  start: number;
+  end: number;
+  layout: LayoutId;
+  facecam: string;
+  split_ratio: number;
+  captions: boolean;
+  caption_style: string;
+  caption_place: string;
+  hook: boolean;
+  hook_text: string;
+  hook_seconds: number;
+  frame: string;
+  frame_color: string;
+  stickers: StickerPlace[];
+  sounds: SoundPlace[];
+}
+
+export interface CaptionStyle {
+  id: string;
+  label: string;
+  spoken: string;
+  pending: string;
+  size: number;
+  outline: number;
+  shadow: number;
+  words: number;
+}
+
+export interface EditorOptions {
+  layouts: { id: LayoutId; label: string; facecam: boolean }[];
+  frames: { id: string; label: string; image: string }[];
+  custom_frame: boolean;
+  caption_styles: CaptionStyle[];
+  caption_places: { id: string; label: string }[];
+  sounds: { id: string; label: string; audio: string }[];
+  stickers: { id: string; image: string }[];
+}
+
+export interface EditorOpen {
+  filename: string;
+  title: string;
+  edit: Edit;
+  saved: boolean;
+  source: { duration: number; width: number; height: number };
+  window: { from: number; to: number };
+  preview: string;
+  strip: string;
+  words: { word: string; start: number; end: number }[];
+  words_from: number;
 }

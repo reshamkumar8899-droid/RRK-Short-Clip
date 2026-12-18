@@ -140,13 +140,18 @@ def rerender(
     style: str | None = None,
     lut: str | None = None,
     template: str = "",
+    edit: dict | None = None,
 ) -> dict:
     """Rebuild one clip with new framing. Returns the new sidecar dict.
 
     `template` names a saved look from `templates/`. Its settings are layered over
     config for this rerender only; explicit flags still win over the template.
+
+    `edit` comes from the app's clip editor (see editor.clean): a new trim, layout,
+    caption style, hook text, frame, stickers and sounds. It wins over everything.
     """
     from . import clip as clipmod
+    from . import editor as editormod
     from . import templates as templatesmod
 
     out_dir = cfg.dir("paths.out", "out")
@@ -163,6 +168,19 @@ def rerender(
         look = templatesmod.load_look(template)
         cfg = templatesmod.apply_look(cfg, look)
         log(f"look template: {template}")
+    if edit:
+        # Checked here too, so the command line can never pass a bad edit.
+        raw_source = Path(str(meta["source"])).expanduser()
+        if not raw_source.is_file():
+            raise FileNotFoundError(f"the source video is gone: {raw_source}")
+        edit = editormod.clean(edit, editormod.MAX_LENGTH, clipmod.probe(raw_source)["duration"])
+        # The editor's choices are explicit, exactly like command-line flags.
+        cfg = templatesmod.apply_look(cfg, editormod.look(edit))
+        _, style, needs_box = editormod.LAYOUTS[edit["layout"]]
+        facecam = edit["facecam"] if needs_box else ""
+        split_ratio = edit["split_ratio"]
+        captions_on = edit["captions"]
+        no_hook = not edit["hook"]
 
     source = Path(str(meta["source"])).expanduser().resolve()
     if not source.exists():
@@ -181,6 +199,10 @@ def rerender(
 
     start = float(meta["start"])
     length = float(meta["duration"])
+    trimmed = False
+    if edit:
+        trimmed = abs(edit["start"] - start) > 0.01 or abs(edit["end"] - edit["start"] - length) > 0.01
+        start, length = float(edit["start"]), round(float(edit["end"]) - float(edit["start"]), 3)
     if length <= 0:
         raise RerenderError(f"{sidecar.name} has a non-positive duration ({length})")
     if start < 0 or start + length > info["duration"] + 0.5:
@@ -190,7 +212,7 @@ def rerender(
         )
 
     # ---- layout: sidecar, then the template, then the explicit flags
-    layout = str(meta["layout"])
+    layout = str(meta["layout"]) if not edit else editormod.LAYOUTS[edit["layout"]][0]
     style_mode = str(meta.get("style") or "plain").strip().lower()
     if style_mode not in clipmod.STYLES:
         warn(f"unknown layout style {style_mode!r} in the sidecar - using plain")
@@ -268,6 +290,8 @@ def rerender(
     if no_hook:
         hook_on = False
     hook = str(meta["hook"] or "") if hook_on else ""
+    if edit and edit["hook"] and edit.get("hook_text"):
+        hook = edit["hook_text"]
     credit_text = str(meta["credit"] or allowed.credit or "").strip()
     bottom_text = str(meta.get("bottom") or "")
     bottom_path = Path(bottom_text).expanduser().resolve() if bottom_text else None
@@ -281,8 +305,16 @@ def rerender(
     # ---- transcript: cached only. No transcription, no moments, no Gemini.
     cache_dir = cfg.dir("paths.work", "work") / "cache"
     cache_path = clipmod.transcript_cache_path(source, cache_dir, cfg)
-    transcript = None if meta.get("caption_words") else clipmod.load_transcript(cache_path)
-    if transcript is None and not meta.get("caption_words"):
+    keep_words = bool(meta.get("caption_words")) and not trimmed
+    transcript = None if keep_words else clipmod.load_transcript(cache_path)
+    if trimmed and transcript is None and meta.get("caption_words"):
+        # No full transcript: move the old words along, losing any outside the old cut.
+        shift = start - float(meta["start"])
+        meta = {**meta, "caption_words": [
+            {**word, "start": round(word["start"] - shift, 3), "end": round(word["end"] - shift, 3)}
+            for word in meta["caption_words"] if 0 <= word["start"] - shift and word["end"] - shift <= length]}
+        keep_words = True
+    if transcript is None and not keep_words:
         warn(
             f"no cached transcript at {cache_path.name}, so captions cannot be rebuilt "
             "(run `run.py clip` once on this source to create the cache). "
@@ -290,7 +322,8 @@ def rerender(
         )
         transcript = []
 
-    words = meta.get("caption_words") or (clipmod.slice_words(transcript, start, length) if transcript else [])
+    words = (meta.get("caption_words") if keep_words else None) or (
+        clipmod.slice_words(transcript, start, length) if transcript else [])
 
     w = int(cfg("video.width", 1080))
     h = int(cfg("video.height", 1920))
@@ -340,6 +373,14 @@ def rerender(
         [],
         hook=bool(hook),
     )
+    frame_path = None
+    sticker_boxes: list[dict] = []
+    if edit:
+        assets = cfg.dir("paths.editor", "work/editor")
+        effects = effects + editormod.sound_effects(edit, assets / "sounds")
+        frame_path = editormod.frame_file(edit["frame"], edit["frame_color"], assets / "frames",
+                                          custom=assets / "custom-frame.png")
+        sticker_boxes = editormod.sticker_overlays(edit)
 
     subs = None
     card_top = None
@@ -376,6 +417,8 @@ def rerender(
         sfx_effects=effects,
         cfg=cfg,
         lut=lut_path,
+        frame_image=frame_path,
+        stickers=sticker_boxes,
     )
 
     after = {
@@ -402,6 +445,8 @@ def rerender(
             "metadata_reused": True,
         }
     )
+    if edit:
+        new_meta.update({"start": round(start, 2), "duration": round(length, 2), "edit": edit})
     out.with_suffix(".json").write_text(
         json.dumps(new_meta, indent=2, ensure_ascii=False), encoding="utf-8"
     )

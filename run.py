@@ -417,6 +417,13 @@ def cmd_rerender(cfg, args) -> int:
     from pipeline import rerender as rerendermod
     from pipeline import templates as templatesmod
 
+    edit = None
+    if args.edit:
+        try:
+            edit = json.loads(Path(args.edit).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            warn(f"could not read the edit file: {exc}")
+            return 1
     try:
         meta = rerendermod.rerender(
             cfg,
@@ -428,10 +435,13 @@ def cmd_rerender(cfg, args) -> int:
             style=args.style,
             lut=args.lut,
             template=args.template,
+            edit=edit,
         )
     except (templatesmod.LookError, FileNotFoundError, ValueError, RuntimeError) as exc:
         warn(str(exc))
         return 1
+    if edit is not None:
+        print("STUDIO_RESULTS " + json.dumps([str(meta.get("file") or "")], ensure_ascii=False))
     print(
         json.dumps(
             {k: v for k, v in meta.items() if k != "transcript"},
@@ -680,6 +690,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--template", default="", metavar="NAME",
                    help="saved look template from templates/ for this rerender only "
                         "(explicit flags still win)")
+    p.add_argument("--edit", default="", metavar="FILE",
+                   help="a JSON edit from the app's clip editor: trim, layout, captions, "
+                        "hook, frame, stickers and sounds")
 
     p = sub.add_parser("trim", help="trim a finished clip into a new file")
     p.add_argument("--file", required=True, help="clip in out/ (or any rendered mp4)")

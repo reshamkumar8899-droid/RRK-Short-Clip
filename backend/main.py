@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from config import settings
-from routes import auth, clips, mobile, moments, platforms, studio
+from routes import auth, clips, editor, mobile, moments, platforms, studio
 
 app = FastAPI(
     title="RRK Clip Studio",
@@ -81,6 +81,8 @@ app.include_router(mobile.router, prefix="/api")
 app.include_router(mobile.media, prefix="/api")
 app.include_router(moments.router, prefix="/api")
 app.include_router(moments.media, prefix="/api")
+app.include_router(editor.router, prefix="/api")
+app.include_router(editor.media, prefix="/api")
 app.include_router(clips.router, prefix="/api")
 
 

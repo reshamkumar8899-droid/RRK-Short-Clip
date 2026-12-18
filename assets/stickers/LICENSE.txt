@@ -1,0 +1,3 @@
+These sticker images are Noto Emoji by Google (https://github.com/googlefonts/noto-emoji),
+from its 2D/png/512 folder, resized to 256x256. They are licensed under the Apache License,
+Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
