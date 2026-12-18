@@ -231,6 +231,7 @@ def home():
         "last_run": memory.get("last_run") or None,
         "youtube": list_platforms()["youtube"],
         "vidiq": _has_key("VIDIQ_API_KEY"),
+        "ai": _has_key("GEMINI_API_KEY") or _has_key("OPENAI_API_KEY"),
         "schedule": {"on": plan["on"], "hours": plan["hours"], "managed": settings.server_mode},
         "pc": not settings.server_mode,
         "google_file": _google_file().is_file(),
@@ -500,6 +501,29 @@ def connect_youtube(body: YouTubeSetup | None = None):
 
 class Key(BaseModel):
     key: str = Field(min_length=10, max_length=500)
+
+
+@router.post("/ai")
+def connect_ai(body: Key):
+    """A free Google AI Studio key writes better titles, hooks and descriptions."""
+    import requests
+
+    key = body.key.strip().strip("\"'")
+    if not re.fullmatch(r"[\x21-\x7e]{20,}", key):
+        raise HTTPException(400, "That does not look like a Google AI key.")
+    try:
+        answer = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                              headers={"x-goog-api-key": key}, timeout=20)
+    except requests.RequestException:
+        raise HTTPException(400, "Google could not be reached. Check your internet connection.") from None
+    if answer.status_code in (400, 401, 403):
+        raise HTTPException(400, "Google did not accept this key. Copy it again from aistudio.google.com/apikey.")
+    path = ROOT / ".env"
+    lines = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
+    lines = [line for line in lines if not line.strip().startswith("GEMINI_API_KEY=")]
+    path.write_text("\n".join([*lines, f"GEMINI_API_KEY={key}"]) + "\n", encoding="utf-8")
+    os.environ["GEMINI_API_KEY"] = key
+    return {"connected": True}
 
 
 @router.post("/vidiq")

@@ -31,8 +31,9 @@ double-click **Start Shorts Studio** in the new folder.
 
 1. **Settings → Connect YouTube.** The first time, the page shows four short steps to get a free
    Google file. You do this only once.
-2. **Create:** paste a video link and click **Make clips**.
-3. **Clips:** watch each clip, change the title if you like, and make it public.
+2. **Settings → AI titles** (optional, free): paste a Google AI key for better titles and hooks.
+3. **Create:** paste a video link and click **Make clips**.
+4. **Clips:** watch each clip, change the title if you like, and make it public.
 
 **Autopilot:** add channels on the Autopilot page. Every few hours it clips their new videos and
 finished live streams, and uploads the clips as private. It runs even when the dashboard is closed,
@@ -45,7 +46,7 @@ its black window is open; close that window to stop it.
 
 | Question | Answer |
 |---|---|
-| Does it cost money? | No. vidIQ is optional and uses your own vidIQ credits. |
+| Does it cost money? | No. The Google AI key is free. vidIQ is optional and uses your own vidIQ credits. |
 | Will it post without asking me? | No. Every upload is private until you make it public. |
 | How many uploads a day? | 6 by default, to stay inside YouTube's free daily limit. |
 | The YouTube sign-in stopped working | In Google Cloud, open Audience and click **Publish app**, then click **Connect again** in Settings. Apps left in Testing are signed out after 7 days. |

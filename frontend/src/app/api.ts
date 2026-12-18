@@ -112,6 +112,7 @@ export interface Home {
   last_run: { at: string; made: number; uploaded: number; waiting: number; problems: string[] } | null;
   youtube: { id: string; name: string } | null;
   vidiq: boolean;
+  ai?: boolean;
   schedule: { on: boolean; hours: number; managed: boolean };
   pc?: boolean;
   google_file?: boolean;
