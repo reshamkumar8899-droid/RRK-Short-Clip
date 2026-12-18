@@ -82,10 +82,21 @@ def _check_rate_limit(client_ip: str) -> None:
         )
 
 
+def _on_this_pc(request: Request) -> bool:
+    try:
+        check_local(request)
+        return True
+    except HTTPException:
+        return False
+
+
 @router.post("/login", response_model=Token)
 async def login(request: Request, form: OAuth2PasswordRequestForm = Depends()):
     client_ip = request.client.host if request.client else "unknown"
     local_in_demo_mode(request)
+    if not settings.demo_mode and form.password == "admin" and _on_this_pc(request):
+        # The browser on this PC signs in by itself; the phone and the private link need the real password.
+        return Token(access_token=_create_token({"sub": settings.admin_username}))
     _check_rate_limit(client_ip)
 
     username = DEMO_USERNAME if settings.demo_mode else settings.admin_username
