@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type CSSProperties, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import toast from "react-hot-toast";
-import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Image as ImageIcon, Loader2, Lock, Plus, Scissors, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, HardDrive, Image as ImageIcon, Loader2, Lock, Plus, Scissors, Trash2 } from "lucide-react";
 import ClipEditor from "./ClipEditor";
 import CoverMaker from "./CoverMaker";
 import { call, flavor, mediaUrl, type AppClip, type ClipState, type Home } from "./api";
@@ -36,7 +36,7 @@ function untilt(event: PointerEvent<HTMLElement>) {
   event.currentTarget.style.setProperty("--rx", "0deg");
 }
 
-export default function ClipsTab({ home, openHome }: { home: Home | null; openHome: () => void }) {
+export default function ClipsTab({ home, openHome, openStorage }: { home: Home | null; openHome: () => void; openStorage: () => void }) {
   const [clips, setClips] = useState<AppClip[] | null>(null);
   const [filter, setFilter] = useState(FILTERS[0]);
   const [open, setOpen] = useState("");
@@ -72,6 +72,7 @@ export default function ClipsTab({ home, openHome }: { home: Home | null; openHo
             {item.label} <span>{clips?.filter(item.test).length}</span>
           </button>
         ))}
+        <button className="free-space" onClick={openStorage}><HardDrive size={16} /> Free up space</button>
       </div>
 
       {clips === null ? (

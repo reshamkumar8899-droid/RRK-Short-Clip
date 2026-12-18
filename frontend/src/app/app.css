@@ -815,3 +815,5 @@
 .storage-go .app-btn { min-height: 40px; padding: 0 16px; font-size: 14px; }
 .storage-go .app-btn.ghost { color: #fff; background: rgb(255 255 255 / 0.1); border-color: rgb(255 255 255 / 0.25); }
 @media (min-width: 860px) { .storage-go { bottom: 20px; } }
+.app-filter .free-space { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; color: #fff; background: var(--ink); }
+.app-filter .free-space:hover { background: #2c2a28; }

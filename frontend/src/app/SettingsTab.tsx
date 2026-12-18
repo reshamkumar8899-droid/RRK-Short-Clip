@@ -1,9 +1,9 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, Loader2, LogOut, Plus } from "lucide-react";
 import { call, isNative, server, signOut, type Act, type Home } from "./api";
 import StoragePanel from "./StoragePanel";
 
-export default function SettingsTab({ home, act }: { home: Home | null; act: Act }) {
+export default function SettingsTab({ home, act, focus = "" }: { home: Home | null; act: Act; focus?: string }) {
   const [signing, setSigning] = useState(false);
 
   async function connectYouTube(client?: unknown) {
@@ -89,7 +89,7 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
             is not permission.</p>
         </Row>
 
-        <Row n={6} title="Free up space" status="Delete old videos, clips and temporary files">
+        <Row n={6} title="Free up space" status="Delete old videos, clips and temporary files" start={focus === "storage"} jump={focus === "storage"}>
           <StoragePanel />
         </Row>
 
@@ -104,13 +104,19 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
   );
 }
 
-function Row({ n, title, status, done, start = false, children }: {
-  n: number; title: string; status?: string; done?: boolean; start?: boolean; children: ReactNode;
+function Row({ n, title, status, done, start = false, jump = false, children }: {
+  n: number; title: string; status?: string; done?: boolean; start?: boolean; jump?: boolean; children: ReactNode;
 }) {
   const [open, setOpen] = useState(start);
+  const here = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!jump || !here.current) return;
+    const top = here.current.getBoundingClientRect().top + window.scrollY - 100;
+    window.scrollTo({ top, behavior: "smooth" });
+  }, [jump]);
   const id = `qa-${n}`;
   return (
-    <li className={open ? "open" : ""}>
+    <li ref={here} className={open ? "open" : ""}>
       <button className="qa-q" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
         <span className="n">{String(n).padStart(2, "0")}</span>
         <span className="t">{title}{status && <small className={done ? "ok" : ""}>{done && <Check size={13} />} {status}</small>}</span>

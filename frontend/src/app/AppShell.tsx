@@ -134,6 +134,7 @@ export default function AppShell() {
 
   // The bar turns dark on light pages, and once the red hero has scrolled away.
   const [pastHero, setPastHero] = useState(false);
+  const [focus, setFocus] = useState("");  // which Settings row to open, e.g. "storage"
   useEffect(() => {
     const check = () => {
       const hero = document.querySelector(".hero");
@@ -183,8 +184,13 @@ export default function AppShell() {
   };
   const go = (id: Tab) => {
     if (scan) openScan("");
+    setFocus("");
     setTab(id);
     window.scrollTo(0, 0);
+  };
+  const openStorage = () => {
+    go("settings");
+    setFocus("storage");
   };
 
   // The one button that matters most right now.
@@ -242,9 +248,9 @@ export default function AppShell() {
               <HomeTab home={home} act={act} shared={shared} clearShared={clearShared} openScan={openScan}
                 openClips={() => go("clips")} openSettings={() => go("settings")} />
             )}
-            {tab === "clips" && <ClipsTab home={home} openHome={() => go("home")} />}
+            {tab === "clips" && <ClipsTab home={home} openHome={() => go("home")} openStorage={openStorage} />}
             {tab === "auto" && <AutoTab home={home} act={act} />}
-            {tab === "settings" && <SettingsTab home={home} act={act} />}
+            {tab === "settings" && <SettingsTab key={focus} home={home} act={act} focus={focus} />}
           </>
         )}
       </main>

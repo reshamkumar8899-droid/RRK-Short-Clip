@@ -20,6 +20,26 @@ jobs:
       - name: Self-test
         run: python run.py selftest
 
+  app:
+    # The app screens: types and the rules React needs (a hook after an early return blanks the page).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Types
+        run: npx tsc -b
+      - name: Lint
+        run: npm run lint
+
   install:
     # The one-command install, then a first start, the way a new user does it.
     runs-on: windows-latest
