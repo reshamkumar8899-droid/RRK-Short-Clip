@@ -2027,7 +2027,10 @@ def clip_video(
     style: str | None = None,
     require_game: bool | None = None,
     lut: str = "",
+    chosen: list[dict] | None = None,
 ) -> list[dict]:
+    """Cut Shorts from one source. `chosen` skips the moment search: the clips are
+    made from exactly those windows (each a dict with start, end and reason)."""
     if layout not in LAYOUTS + ("auto",):
         raise ValueError(f"layout must be one of auto, {', '.join(LAYOUTS)}")
     if min_len < 3 or max_len <= min_len:
@@ -2167,7 +2170,30 @@ def clip_video(
     # Why the LLM picker was not used, so the fallback can say so in one line
     # instead of leaving the user to guess why every clip scored 0.00.
     skip_reason = ""
-    if not moments_enabled:
+    if chosen:
+        moments = [
+            {
+                "start": float(item["start"]),
+                "end": float(item["end"]),
+                "length": round(float(item["end"]) - float(item["start"]), 3),
+                "reason": str(item.get("reason") or "picked by you"),
+                "hook": str(item.get("hook") or ""),
+                # Not None, so the window is kept exactly as picked (no snapping).
+                "llm": 1.0,
+                "loudness": None,
+                "score": float(item.get("score") or 0.0),
+            }
+            for item in chosen
+            if 0 <= float(item["start"]) < float(item["end"]) <= info["duration"] + 0.5
+        ]
+        if not moments:
+            raise ValueError("none of the picked moments fit inside this video")
+        if info["has_audio"]:
+            try:
+                transcript = transcribe_full(source, cache_dir, info["duration"], cfg)
+            except Exception as exc:  # noqa: BLE001 - captions get their own pass
+                warn(f"could not load the transcript ({exc})")
+    elif not moments_enabled:
         skip_reason = "moments.enabled is false in config.json"
     elif not info["has_audio"]:
         skip_reason = "the source has no audio track"
@@ -2200,18 +2226,33 @@ def clip_video(
         warn("nothing to cut")
         return []
 
-    ordered = sorted(moments, key=lambda moment: moment["start"])
-    overlaps = any(b["start"] < a["end"] - 0.05 for a, b in zip(ordered, ordered[1:]))
-    if cfg("studio.batch", "") and (len(moments) < count or overlaps):
-        # Keep the picked moments and fill the free time between them, so short
-        # or quiet inputs still yield the requested number of distinct cuts.
-        moments = fill_moments(moments, series, info["duration"], count, min_len, max_len)
+    if not chosen:
+        # Every run leaves a heat graph behind, so its moments can be looked at
+        # (and more clips picked) in the app later. Never a reason to fail.
+        try:
+            from . import heat
 
-    # Keep only moments that show actual game footage (majority of 3 frames).
-    moments = filter_game_moments(moments, source, cfg, work, require_game)
-    if not moments:
-        warn("nothing to cut: no planned moment shows game footage")
-        return []
+            fetched: dict = {}
+            record = source.with_suffix(".fetch.json")
+            if record.is_file():
+                fetched = json.loads(record.read_text(encoding="utf-8"))
+            heat.from_source(cfg, source, duration=info["duration"], series=series,
+                             words=transcript or None, fetched=fetched, url=source_url)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not save the heat graph ({exc})")
+
+        ordered = sorted(moments, key=lambda moment: moment["start"])
+        overlaps = any(b["start"] < a["end"] - 0.05 for a, b in zip(ordered, ordered[1:]))
+        if cfg("studio.batch", "") and (len(moments) < count or overlaps):
+            # Keep the picked moments and fill the free time between them, so short
+            # or quiet inputs still yield the requested number of distinct cuts.
+            moments = fill_moments(moments, series, info["duration"], count, min_len, max_len)
+
+        # Keep only moments that show actual game footage (majority of 3 frames).
+        moments = filter_game_moments(moments, source, cfg, work, require_game)
+        if not moments:
+            warn("nothing to cut: no planned moment shows game footage")
+            return []
 
     log(f"planned {len(moments)} clip(s):")
     for number, moment in enumerate(moments, start=1):

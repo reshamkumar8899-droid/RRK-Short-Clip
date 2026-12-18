@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, ArrowRight, Check, CircleCheck, ClipboardPaste, Clock, Loader2, RotateCw, Sparkles, Upload } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, CircleCheck, ClipboardPaste, Clock, Flame, Loader2, RotateCw, Sparkles, Upload } from "lucide-react";
 import toast from "react-hot-toast";
-import { call, sendVideo, type Act, type Home, type QueueStatus } from "./api";
+import { call, clock, sendVideo, type Act, type Home, type Job, type QueueStatus, type ScanSummary } from "./api";
+import { useJob } from "./MomentsView";
 
 const STATUS: Record<QueueStatus, string> = {
   waiting: "Waiting", working: "Working", done: "Done", failed: "Failed", expired: "Skipped",
@@ -25,13 +26,61 @@ interface Props {
   clearShared: () => void;
   openClips: () => void;
   openSettings: () => void;
+  openScan: (id: string) => void;
 }
 
-export default function HomeTab({ home, act, shared, clearShared, openClips, openSettings }: Props) {
+const SCAN_JOB = "scan-job";
+
+export default function HomeTab({ home, act, shared, clearShared, openClips, openSettings, openScan }: Props) {
   const [url, setUrl] = useState("");
   const [adding, setAdding] = useState(false);
   const [sent, setSent] = useState<number | null>(null);
+  const [scans, setScans] = useState<ScanSummary[]>([]);
+  const [scanJob, setScanJob] = useState(() => localStorage.getItem(SCAN_JOB) || "");
   const picker = useRef<HTMLInputElement>(null);
+
+  const loadScans = async () => {
+    try {
+      const answer = await call<{ scans: ScanSummary[]; running: Job[] }>("GET", "/scans");
+      setScans(answer.scans);
+      if (!localStorage.getItem(SCAN_JOB) && answer.running[0]) follow(answer.running[0].id);
+    } catch {
+      /* the list is a nicety */
+    }
+  };
+  useEffect(() => {
+    void loadScans();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function follow(id: string) {
+    if (id) localStorage.setItem(SCAN_JOB, id);
+    else localStorage.removeItem(SCAN_JOB);
+    setScanJob(id);
+  }
+  const scanning = useJob(scanJob, (end) => {
+    follow("");
+    if (end.status === "done" && end.scan) {
+      toast.success("The moments are ready.");
+      openScan(end.scan);
+    } else if (end.problem) {
+      toast.error(end.problem);
+    }
+    void loadScans();
+  });
+
+  async function scan() {
+    setAdding(true);
+    try {
+      const started = await call<Job>("POST", "/scans", { url: url.trim() });
+      follow(started.id);
+      setUrl("");
+    } catch (reason) {
+      toast.error((reason as Error).message);
+    } finally {
+      setAdding(false);
+    }
+  }
 
   useEffect(() => {
     if (!shared) return;
@@ -86,11 +135,15 @@ export default function HomeTab({ home, act, shared, clearShared, openClips, ope
             <button className="app-btn primary" disabled={adding || url.trim().length < 5}>
               Make clips {adding ? <Loader2 className="spin" size={18} /> : <ArrowRight size={18} />}
             </button>
-            <button type="button" className="app-btn ghost" disabled={sent !== null} onClick={() => picker.current?.click()}>
-              <Upload size={18} /> {sent === null ? "Upload a video" : `Sending ${Math.round(sent * 100)}%`}
-              {sent !== null && <i className="fill" style={{ width: `${sent * 100}%` }} />}
+            <button type="button" className="app-btn ghost" disabled={adding || url.trim().length < 5 || Boolean(scanJob)}
+              onClick={() => void scan()}>
+              <Flame size={18} /> Pick the moments
             </button>
           </div>
+          <button type="button" className="upload-link" disabled={sent !== null} onClick={() => picker.current?.click()}>
+            <Upload size={16} /> {sent === null ? "Or upload a video from this device" : `Sending ${Math.round(sent * 100)}%`}
+            {sent !== null && <i className="fill" style={{ width: `${sent * 100}%` }} />}
+          </button>
           <input ref={picker} type="file" accept="video/*,.mkv" hidden onChange={(e) => void send(e.target.files?.[0])} />
         </form>
 
@@ -108,6 +161,37 @@ export default function HomeTab({ home, act, shared, clearShared, openClips, ope
           <span><b>YouTube is not connected</b>Clips are made and saved, but not uploaded.</span>
           <ArrowRight size={17} />
         </button>
+      )}
+
+      {scanJob && (
+        <section className="app-card now" aria-live="polite">
+          <div className="row">
+            <b><Flame size={16} /> {scanning?.stage || "Starting the scan"}</b>
+            <span className="num">{scanning?.percent ?? 2}%</span>
+          </div>
+          <div className="track"><i style={{ width: `${scanning?.percent ?? 2}%` }} /></div>
+          <p>Finding the hottest moments. A long stream takes a while: you can leave this page.</p>
+        </section>
+      )}
+
+      {scans.length > 0 && (
+        <section>
+          <div className="app-sub"><h2>Pick moments again</h2></div>
+          <ul className="app-list">
+            {scans.slice(0, 6).map((item) => (
+              <li key={item.id}>
+                <span className="mark done"><Flame size={16} /></span>
+                <div>
+                  <b>{item.title}</b>
+                  <small>
+                    {clock(item.duration)}, {item.moments} moments{item.made ? `, ${item.made} made` : ""}
+                  </small>
+                </div>
+                <button className="link" onClick={() => openScan(item.id)}>Open</button>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {working && (

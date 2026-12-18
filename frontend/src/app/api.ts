@@ -138,3 +138,70 @@ export interface AppClip {
 
 /** Runs a request, shows how it went, and reloads the home data. */
 export type Act = (work: () => Promise<unknown>, done?: string) => Promise<boolean>;
+
+export type JobStatus = "queued" | "running" | "done" | "failed";
+
+export interface Job {
+  id: string;
+  kind: "scan" | "make";
+  status: JobStatus;
+  percent: number;
+  stage: string;
+  scan: string;
+  files: string[];
+  problem: string;
+  label: string;
+}
+
+export type Lane = "replays" | "chat" | "comments" | "loudness" | "reactions";
+
+export interface Moment {
+  n: number;
+  start: number;
+  end: number;
+  peak: number;
+  heat: number;
+  stars: number;
+  reasons: string[];
+  quote: string;
+  frame: string;
+}
+
+export interface Scan {
+  id: string;
+  title: string;
+  channel: string;
+  url: string;
+  duration: number;
+  views: number | null;
+  bucket: number;
+  heat: number[];
+  lanes: Partial<Record<Lane, number[]>>;
+  signals: Record<Lane, { ok: boolean; detail: string }>;
+  moments: Moment[];
+  made: Record<string, string[] | string>;
+  poster: string;
+  jobs: Job[];
+  created: string;
+}
+
+export interface ScanSummary {
+  id: string;
+  title: string;
+  channel: string;
+  duration: number;
+  url: string;
+  created: string;
+  moments: number;
+  made: number;
+}
+
+/** 75 -> "1:15", 7630 -> "2:07:10". */
+export function clock(seconds: number | null | undefined): string {
+  if (seconds == null) return "";
+  const whole = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const rest = String(whole % 60).padStart(2, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
+}

@@ -1642,6 +1642,44 @@ def check_auto_run():
     return "each video is clipped once; clips upload as private and survive an outage"
 
 
+def check_heat_moments():
+    """The heat graph blends the lanes it has and explains each moment."""
+    from . import heat, scan
+
+    duration = 600.0
+    messages = [(float(t), 1.0) for t in range(0, 600, 20)] + [(300.0 + i * 0.2, 1.0) for i in range(80)]
+    words = [{"word": w, "start": 100.0 + i * 0.4, "end": 100.3 + i * 0.4}
+             for i, w in enumerate(["wow", "insane", "bro", "wow"] * 5)]
+    series = [(t * 0.5, -40.0 + (25.0 if 440 <= t * 0.5 < 450 else 0.0)) for t in range(1200)]
+    heatmap = [{"start_time": t, "end_time": t + 6, "value": 1.0 if t in (0, 498) else 0.2} for t in range(0, 600, 6)]
+    comments = [{"text": "5:01 the chat went crazy", "like_count": 40}, {"text": "lol at 05:02", "like_count": 0},
+                {"text": "no time here"}, {"text": "1:99 is not a time"}]
+    report = heat.build(duration, heatmap=heatmap, messages=messages, comments=comments, series=series, words=words)
+    assert len(report["heat"]) == 480 and max(report["heat"]) == 100, report["heat"][:5]
+    assert set(report["lanes"]) == set(heat.LANES), report["lanes"].keys()
+    first = report["moments"][0]
+    assert first["start"] <= 300 <= first["end"], first
+    assert any("Chat" in r and "busier" in r for r in first["reasons"]), first["reasons"]
+    assert any("comments point here" in r for r in first["reasons"]), first["reasons"]
+    found = [m for m in report["moments"] if m["start"] <= 101 <= m["end"]]
+    assert found and any("Streamer reacts" in r for r in found[0]["reasons"]), report["moments"]
+    assert not any(m["end"] <= 30 for m in report["moments"][:3]), "the replay spike at 0:00 is discounted"
+    peaks = [m["peak"] for m in report["moments"]]
+    assert all(abs(a - b) >= 30 for i, a in enumerate(peaks) for b in peaks[i + 1:]), peaks
+    assert report["signals"]["comments"]["detail"] == "2 timestamps", report["signals"]["comments"]
+    empty = heat.build(120.0)
+    assert empty["moments"] == [] and not any(v["ok"] for v in empty["signals"].values())
+    assert heat.scan_id(Path("x.mp4"), "QQV-0OUGxGs") == "QQV-0OUGxGs"
+    assert heat.valid_id("QQV-0OUGxGs") and not heat.valid_id("../x") and not heat.valid_id("")
+    assert scan.parse_custom("12:30-13:10") == (750.0, 790.0)
+    for bad in ("13:10-12:30", "1:00-1:01", "0:00-4:00", "soon"):
+        try:
+            scan.parse_custom(bad)
+            raise AssertionError(f"{bad} must be refused")
+        except ValueError:
+            pass
+
+
 def check_auto_youtube():
     from unittest.mock import patch
 
@@ -5231,6 +5269,7 @@ CHECKS: list[tuple[str, object]] = [
     ("auto run", check_auto_run),
     ("auto pasted links", check_auto_links),
     ("auto youtube connection", check_auto_youtube),
+    ("heat graph and moments", check_heat_moments),
     ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),

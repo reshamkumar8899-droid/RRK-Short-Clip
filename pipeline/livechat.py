@@ -135,6 +135,22 @@ def _offset_sidecar(source: Path) -> float:
         return 0.0
 
 
+def messages(source: Path | None) -> list[tuple[float, float]]:
+    """Every chat message as (seconds into the saved video, weight); [] without a replay."""
+    path = find_chat_file(source)
+    if path is None:
+        return []
+    try:
+        data = _read_replay(path)
+    except (OSError, ValueError) as exc:
+        warn(f"could not read the chat replay ({path.name}: {exc})")
+        return []
+    entries: list[tuple[float, float]] = []
+    _walk(data, None, entries)
+    offset = _offset_sidecar(Path(source)) if source is not None else 0.0
+    return [(when - offset, weight) for when, weight in entries]
+
+
 def spikes(source: Path | None, duration: float, cfg=None) -> list[tuple[float, float]]:
     """(time, 0..1 score) buckets, or [] when there is no chat replay."""
     path = find_chat_file(source)

@@ -235,3 +235,5 @@ function Detail({ clip, youtube, close, changed }: DetailProps) {
     document.body,
   );
 }
+
+export { Detail as ClipDetail };

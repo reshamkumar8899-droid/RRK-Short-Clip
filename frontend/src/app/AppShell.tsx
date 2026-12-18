@@ -6,6 +6,7 @@ import HomeTab from "./HomeTab";
 import ClipsTab from "./ClipsTab";
 import AutoTab from "./AutoTab";
 import SettingsTab from "./SettingsTab";
+import MomentsView from "./MomentsView";
 import "./app.css";
 
 type Tab = "home" | "clips" | "auto" | "settings";
@@ -94,6 +95,8 @@ function SignIn({ onDone }: { onDone: () => void }) {
 export default function AppShell() {
   const [signedIn, setSignedIn] = useState(hasLogin);
   const [tab, setTab] = useState<Tab>("home");
+  // An open scan lives in the address (#moments/<id>), so a reload keeps it open.
+  const [scan, setScan] = useState(() => decodeURIComponent(window.location.hash.match(/^#moments\/(.+)$/)?.[1] || ""));
   const [home, setHome] = useState<Home | null>(null);
   const [offline, setOffline] = useState("");
   const [shared, setShared] = useState(takeSharedLink);
@@ -116,11 +119,15 @@ export default function AppShell() {
       setShared(found);
       setTab("home");
     };
+    // The Back button closes an open scan.
+    const moved = () => setScan(decodeURIComponent(window.location.hash.match(/^#moments\/(.+)$/)?.[1] || ""));
     window.addEventListener("signed-out", out);
     window.addEventListener("shared-link", link);
+    window.addEventListener("popstate", moved);
     return () => {
       window.removeEventListener("signed-out", out);
       window.removeEventListener("shared-link", link);
+      window.removeEventListener("popstate", moved);
     };
   }, []);
 
@@ -152,7 +159,13 @@ export default function AppShell() {
       return false;
     }
   };
+  const openScan = (id: string) => {
+    setScan(id);
+    window.history.pushState(null, "", id ? `#moments/${encodeURIComponent(id)}` : window.location.pathname);
+    window.scrollTo(0, 0);
+  };
   const go = (id: Tab) => {
+    if (scan) openScan("");
     setTab(id);
     window.scrollTo(0, 0);
   };
@@ -189,13 +202,19 @@ export default function AppShell() {
       </header>
       <main className="app-main">
         {offline && <p className="app-banner" role="status">{offline}</p>}
-        {tab === "home" && (
-          <HomeTab home={home} act={act} shared={shared} clearShared={clearShared}
-            openClips={() => go("clips")} openSettings={() => go("settings")} />
+        {scan ? (
+          <MomentsView key={scan} id={scan} close={() => openScan("")} youtube={home?.youtube?.name} />
+        ) : (
+          <>
+            {tab === "home" && (
+              <HomeTab home={home} act={act} shared={shared} clearShared={clearShared} openScan={openScan}
+                openClips={() => go("clips")} openSettings={() => go("settings")} />
+            )}
+            {tab === "clips" && <ClipsTab home={home} openHome={() => go("home")} />}
+            {tab === "auto" && <AutoTab home={home} act={act} />}
+            {tab === "settings" && <SettingsTab home={home} act={act} />}
+          </>
         )}
-        {tab === "clips" && <ClipsTab home={home} openHome={() => go("home")} />}
-        {tab === "auto" && <AutoTab home={home} act={act} />}
-        {tab === "settings" && <SettingsTab home={home} act={act} />}
       </main>
     </div>
   );

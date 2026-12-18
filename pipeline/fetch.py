@@ -599,6 +599,7 @@ def fetch(
 
     info = {
         "file": str(path),
+        "id": meta.get("id") or "",
         "url": url,
         "title": meta.get("title") or path.stem,
         "channel": meta.get("channel") or meta.get("uploader") or channel,
@@ -616,6 +617,9 @@ def fetch(
         "height": meta.get("height"),
         "live_replay": replay,
         "chat": str(chat_path) if chat_path else "",
+        # YouTube's "most replayed" graph and the view count, for the heat graph.
+        "heatmap": meta.get("heatmap") or [],
+        "view_count": meta.get("view_count"),
         "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
