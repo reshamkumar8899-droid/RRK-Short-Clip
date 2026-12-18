@@ -292,3 +292,31 @@ export function flavor(name: string) {
   for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return FLAVORS[hash % FLAVORS.length];
 }
+
+/** A cover for a clip, as the cover maker sends it. */
+export interface CoverSpec {
+  picture: "clip" | "clean";
+  at: number;
+  zoom: number;
+  text: string;
+  highlight: number;
+  style: string;
+  place: "top" | "middle" | "bottom";
+  size: number;
+  emoji: string;
+  pop: boolean;
+}
+
+export interface CoverOpen {
+  cover: CoverSpec;
+  duration: number;
+  has_source: boolean;
+  suggestions: string[];
+  styles: { id: string; label: string }[];
+  stickers: string[];
+  key: string;
+  image: string;
+  strip: string;
+  saved: boolean;
+  file_url: string;
+}

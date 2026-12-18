@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type CSSProperties, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import toast from "react-hot-toast";
-import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Loader2, Lock, Plus, Scissors, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Image as ImageIcon, Loader2, Lock, Plus, Scissors, Trash2 } from "lucide-react";
 import ClipEditor from "./ClipEditor";
+import CoverMaker from "./CoverMaker";
 import { call, flavor, mediaUrl, type AppClip, type ClipState, type Home } from "./api";
 
 const LABEL: Record<ClipState, string> = {
@@ -123,6 +124,7 @@ const back = () => window.history.back();
 
 function Detail({ clip, youtube, close, changed, openOther }: DetailProps) {
   const [editing, setEditing] = useState(false);
+  const [covering, setCovering] = useState(false);
   const [title, setTitle] = useState(clip.title);
   const [description, setDescription] = useState(clip.description);
   const [busy, setBusy] = useState("");
@@ -219,9 +221,14 @@ function Detail({ clip, youtube, close, changed, openOther }: DetailProps) {
           )}
           {!confirm && (
             <div className="app-actions">
-              <button className="app-btn edit-clip" disabled={Boolean(busy)} onClick={() => setEditing(true)}>
-                <Scissors size={18} /> Edit clip
-              </button>
+              <div className="make-row">
+                <button className="app-btn edit-clip" disabled={Boolean(busy)} onClick={() => setEditing(true)}>
+                  <Scissors size={18} /> Edit clip
+                </button>
+                <button className="app-btn edit-clip" disabled={Boolean(busy)} onClick={() => setCovering(true)}>
+                  <ImageIcon size={18} /> Make cover
+                </button>
+              </div>
               {clip.state !== "public" && (
                 <button className="app-btn primary" disabled={locked} onClick={() => setConfirm("public")}>
                   {busy === "public" ? <><Loader2 className="spin" size={18} /> Publishing…</> : <><Globe size={18} /> Make public</>}
@@ -256,6 +263,9 @@ function Detail({ clip, youtube, close, changed, openOther }: DetailProps) {
           )}
         </div>
       </div>
+      {covering && (
+        <CoverMaker filename={clip.filename} title={clip.title} uploaded={uploaded} close={() => setCovering(false)} />
+      )}
       {editing && (
         <ClipEditor filename={clip.filename} close={() => setEditing(false)}
           exported={(file) => {

@@ -1685,6 +1685,55 @@ def check_clip_editor():
     return "bad trims, layouts and stickers are refused; 11 frames keep the middle clear; sounds are made"
 
 
+def check_cover_maker():
+    """Every cover style draws a full-size picture; odd input is cleaned; uploads find the saved cover."""
+    import json as _json
+    import tempfile
+
+    from PIL import Image
+
+    from . import cover, studio_publish
+
+    spec = cover.clean({"text": "  Wait #shorts for 🔥 the end  ", "style": "nope", "zoom": 9, "at": -3, "size": 0.1,
+                        "highlight": 99, "emoji": "../../x", "picture": "clean", "place": "side"}, 20.0, False)
+    assert spec["text"] == "Wait for the end", spec["text"]
+    assert (spec["style"], spec["place"], spec["picture"], spec["emoji"]) == ("punch", "top", "clip", ""), spec
+    assert (spec["zoom"], spec["at"], spec["size"], spec["highlight"]) == (1.6, 0.0, 0.7, 3), spec
+    try:
+        cover.clean("x", 20.0, True)  # type: ignore[arg-type]
+    except cover.CoverError:
+        pass
+    else:
+        raise AssertionError("accepted a cover that is not a dict")
+    meta = {"title": "Bar me lagi shart bani sabse bada scandal #shorts", "hook": "He did not expect this", "duration": 40}
+    ideas = cover.suggestions(meta)
+    assert ideas[0] == "He did not expect this" and "Bar me lagi shart" in ideas and len(ideas) <= 10, ideas
+    assert cover.default(meta, True)["text"] == "He did not expect this"
+    picture = Image.new("RGB", (720, 1280), (40, 90, 140))
+    for style in cover.STYLES:
+        for place in cover.PLACES:
+            image = cover.render(picture, {**spec, "style": style, "place": place,
+                                           "text": "A really long headline that has to wrap onto several lines"})
+            assert image.size == (1080, 1920) and image.mode == "RGB", style
+            colours = image.resize((54, 96)).getcolors(54 * 96)
+            assert colours is None or len(colours) > 3, f"{style} drew no headline"
+    plain = cover.render(picture, {**spec, "text": ""})
+    assert plain.getpixel((540, 960))[2] > 100, "a cover with no headline keeps the picture"
+    hindi = cover.render(picture, {**spec, "text": "यह देखो"})
+    assert hindi.size == (1080, 1920)
+    with tempfile.TemporaryDirectory() as folder:
+        clip = Path(folder) / "clip.mp4"
+        clip.write_bytes(b"x")
+        assert studio_publish.saved_cover(clip) is None
+        made = Path(folder) / "made.jpg"
+        plain.save(made)
+        clip.with_suffix(".json").write_text(_json.dumps({"cover_file": str(made)}), encoding="utf-8")
+        assert studio_publish.saved_cover(clip) == made
+        made.unlink()
+        assert studio_publish.saved_cover(clip) is None, "a deleted cover falls back to a frame"
+    return f"{len(cover.STYLES)} styles x {len(cover.PLACES)} places draw; odd input cleaned; uploads use the saved cover"
+
+
 def check_heat_moments():
     """The heat graph blends the lanes it has and explains each moment."""
     from . import heat, scan
@@ -5314,6 +5363,7 @@ CHECKS: list[tuple[str, object]] = [
     ("auto youtube connection", check_auto_youtube),
     ("heat graph and moments", check_heat_moments),
     ("clip editor", check_clip_editor),
+    ("cover maker", check_cover_maker),
     ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),

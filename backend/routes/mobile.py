@@ -405,11 +405,14 @@ def publish(filename: str, body: Publish):
 @router.delete("/clips/{filename}")
 def delete(filename: str):
     path = _safe_clip(filename)
+    cover_file = str(_sidecar(path).get("cover_file") or "")
     try:
         path.unlink()
     except OSError:
         raise HTTPException(409, "The clip is in use right now. Try again in a moment.") from None
     path.with_suffix(".json").unlink(missing_ok=True)
+    if cover_file:
+        Path(cover_file).unlink(missing_ok=True)
     return {"deleted": True}
 
 

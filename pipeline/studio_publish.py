@@ -90,15 +90,32 @@ def apply_cover(youtube, video_id, clip, seconds, wait):
     else:
         return "Video is still processing. Apply the cover again after processing."
     with tempfile.TemporaryDirectory() as folder:
-        image = Path(folder) / "cover.jpg"
-        subprocess.run(["ffmpeg", "-v", "error", "-ss", str(seconds), "-i", str(clip),
-                        "-frames:v", "1", "-q:v", "2", str(image)], capture_output=True, timeout=60, check=True)
+        image = saved_cover(clip)
+        if image is None:  # no cover made in the cover maker: a frame from the middle of the clip
+            image = Path(folder) / "cover.jpg"
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", str(seconds), "-i", str(clip),
+                            "-frames:v", "1", "-q:v", "2", str(image)], capture_output=True, timeout=60, check=True)
         media = MediaFileUpload(str(image), mimetype="image/jpeg")
         try:
             youtube.thumbnails().set(videoId=video_id, media_body=media).execute()
+        except Exception as exc:  # noqa: BLE001 - explain the common refusal in plain words
+            if getattr(getattr(exc, "resp", None), "status", None) == 403:
+                raise ValueError("YouTube only takes custom covers from verified channels. Verify yours for free "
+                                 "at youtube.com/verify (it asks for your phone number), then try again.") from None
+            raise
         finally:
             upload._close_media(media)
     return "Cover applied."
+
+
+def saved_cover(clip: Path) -> Path | None:
+    """The cover made for this clip in the cover maker, if there is one."""
+    try:
+        meta = json.loads(clip.with_suffix(".json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    file = Path(str(meta.get("cover_file") or ""))
+    return file if meta.get("cover_file") and file.is_file() else None
 
 
 def publish(cfg, platform, body, action="publish"):
@@ -188,6 +205,8 @@ def publish(cfg, platform, body, action="publish"):
             try:
                 service = build("youtube", "v3", credentials=creds, cache_discovery=False)
                 result["cover"] = apply_cover(service, video_id, clip, body["cover_seconds"], True)
+            except ValueError as exc:
+                result["cover"] = f"Video uploaded. {exc}"
             except Exception:
                 result["cover"] = "Video uploaded. Apply the cover in Studio after processing."
             with db:
