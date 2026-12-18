@@ -274,3 +274,21 @@ export interface EditorOpen {
   words: { word: string; start: number; end: number }[];
   words_from: number;
 }
+
+/** Each clip gets its own bold colour, always the same one for the same file. */
+export const FLAVORS = [
+  { bg: "#e5262b", ink: "#fff" },
+  { bg: "#f4c20d", ink: "#1a1200" },
+  { bg: "#1e9e45", ink: "#fff" },
+  { bg: "#1f8ae6", ink: "#fff" },
+  { bg: "#ff7a1a", ink: "#1f0e00" },
+  { bg: "#7a35d6", ink: "#fff" },
+  { bg: "#3a2418", ink: "#fff" },
+  { bg: "#0aa5a0", ink: "#fff" },
+];
+
+export function flavor(name: string) {
+  let hash = 7;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return FLAVORS[hash % FLAVORS.length];
+}

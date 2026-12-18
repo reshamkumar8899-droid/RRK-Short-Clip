@@ -4,7 +4,7 @@ const config: CapacitorConfig = {
   appId: "com.rrkclips.app",
   appName: "RRK Clips",
   webDir: "dist",
-  backgroundColor: "#0b0d12",
+  backgroundColor: "#130d0b",
   plugins: { SystemBars: { style: "DARK" } },
 };
 

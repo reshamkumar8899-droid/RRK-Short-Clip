@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import toast from "react-hot-toast";
-import { Film, House, Loader2, Radio, Settings2, type LucideIcon } from "lucide-react";
+import { Film, House, Loader2, MonitorPlay, Radio, Settings2, type LucideIcon } from "lucide-react";
 import { call, hasLogin, isNative, onThisPc, server, signIn, type Act, type Home } from "./api";
 import HomeTab from "./HomeTab";
 import ClipsTab from "./ClipsTab";
 import AutoTab from "./AutoTab";
 import SettingsTab from "./SettingsTab";
 import MomentsView from "./MomentsView";
+import { Footer, Intro } from "./Chrome";
 import "./app.css";
 
 type Tab = "home" | "clips" | "auto" | "settings";
@@ -31,8 +32,8 @@ function takeSharedLink(): string {
 function Logo() {
   return (
     <span className="app-logo">
-      <img src="/icon.svg" alt="" width={28} height={28} />
-      <span>Shorts Studio</span>
+      <img src="/icon.svg" alt="" width={30} height={30} />
+      <span>Shorts<br />Studio</span>
     </span>
   );
 }
@@ -131,6 +132,22 @@ export default function AppShell() {
     };
   }, []);
 
+  // The bar turns dark on light pages, and once the red hero has scrolled away.
+  const [pastHero, setPastHero] = useState(false);
+  useEffect(() => {
+    const check = () => {
+      const hero = document.querySelector(".hero");
+      setPastHero(!hero || hero.getBoundingClientRect().bottom < 70);
+    };
+    check();
+    window.addEventListener("scroll", check, { passive: true });
+    window.addEventListener("resize", check);
+    return () => {
+      window.removeEventListener("scroll", check);
+      window.removeEventListener("resize", check);
+    };
+  }, [tab, scan, signedIn]);
+
   const busy = Boolean(home?.running);
   useEffect(() => {
     if (!signedIn) return;
@@ -178,9 +195,14 @@ export default function AppShell() {
     setTimeout(() => document.getElementById("link")?.focus(), 50);
   };
 
+  // Each page has its own colour, like a section of one long site.
+  const page = scan ? "moments" : tab;
+  const tone = scan ? "dark" : tab === "home" ? "hot" : "paper";
+
   return (
-    <div className="app">
-      <header className="app-top">
+    <div className="app" data-page={page} data-tone={tone}>
+      <Intro />
+      <header className="app-top" data-tone={tone === "hot" && pastHero ? "paper" : tone}>
         <div className="app-bar">
           <Logo />
           <nav className="app-nav" aria-label="Main">
@@ -195,6 +217,16 @@ export default function AppShell() {
               </button>
             ))}
           </nav>
+          <div className="app-pills">
+            <button className={`pill ${home?.youtube ? "on" : ""}`} onClick={() => go("settings")}
+              title={home?.youtube ? `YouTube: ${home.youtube.name}` : "YouTube is not connected"}>
+              <MonitorPlay size={15} /> <span>{home?.youtube ? "On" : "Off"}</span>
+            </button>
+            <button className="pill" onClick={() => go("clips")} title="Clips saved">
+              <Film size={15} /> <span className="num">{String(home?.counts.clips ?? 0).padStart(3, "0")}</span>
+              {Boolean(home?.counts.waiting) && <i className="badge-dot" aria-label={`${home?.counts.waiting} waiting`} />}
+            </button>
+          </div>
           <button className="app-btn primary cta" onClick={lead}>
             {needsYouTube ? "Connect YouTube" : "Make clips"}
           </button>
@@ -216,6 +248,7 @@ export default function AppShell() {
           </>
         )}
       </main>
+      <Footer go={go} />
     </div>
   );
 }

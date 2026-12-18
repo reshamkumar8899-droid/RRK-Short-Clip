@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from "react";
-import { Check, KeyRound, Loader2, LogOut, MonitorPlay, Sparkles } from "lucide-react";
+import { Check, Loader2, LogOut, Plus } from "lucide-react";
 import { call, isNative, server, signOut, type Act, type Home } from "./api";
 
 export default function SettingsTab({ home, act }: { home: Home | null; act: Act }) {
@@ -26,70 +26,102 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
   const needsFile = Boolean(home?.pc && !home.youtube && !home.google_file);
 
   return (
-    <>
-      <header className="app-head">
-        <h1>Settings</h1>
-        <p>Accounts and sign-in.</p>
-      </header>
-
-      <section className="app-card account">
-        <span className="mark"><MonitorPlay size={18} /></span>
-        <div>
-          <b>YouTube</b>
-          <small>
-            {!home ? "Checking…" : signing ? "Finish the sign-in in your browser…" : home.youtube ? home.youtube.name
+    <section className="qa">
+      <div className="qa-head">
+        <h1 className="giant-word">Set<br />up</h1>
+        <p>Everything to connect before your first upload. Each one takes a minute.</p>
+      </div>
+      <ol className="qa-list">
+        <Row n={1} title="Connect YouTube" status={home?.youtube ? home.youtube.name : "Not connected"} done={Boolean(home?.youtube)}
+          start={Boolean(home && !home.youtube)}>
+          <p>
+            {!home ? "Checking…" : signing ? "Finish the sign-in in your browser…" : home.youtube
+              ? `Clips upload to ${home.youtube.name}, always as private first.`
               : home.pc ? "Connect the channel your clips go to. They are always uploaded as private."
               : "Connect YouTube on the PC that runs Shorts Studio."}
-          </small>
-        </div>
-        {home?.youtube && !signing && <i className="state public"><Check size={13} /> Connected</i>}
-        {home?.pc && !needsFile && (
-          <button className={home.youtube ? "link" : "app-btn primary"} disabled={signing} onClick={() => void connectYouTube()}>
-            {signing ? <Loader2 className="spin" size={18} /> : home.youtube ? "Connect again" : "Connect YouTube"}
-          </button>
+          </p>
+          {home?.pc && !needsFile && (
+            <button className={home.youtube ? "app-btn ghost" : "app-btn primary"} disabled={signing} onClick={() => void connectYouTube()}>
+              {signing ? <Loader2 className="spin" size={18} /> : home.youtube ? "Connect again" : "Connect YouTube"}
+            </button>
+          )}
+          {needsFile && (
+            <div className="steps">
+              <p className="hint">First time only: YouTube needs a free Google file that lets Shorts Studio upload for you.</p>
+              <ol>
+                <li>Open <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noreferrer">Google Cloud</a> and
+                  make a project with any name.</li>
+                <li>Turn on <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank"
+                  rel="noreferrer">YouTube Data API v3</a>.</li>
+                <li>In <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noreferrer">Google Auth
+                  Platform</a>, fill in the app name and your email, choose External, then on Audience click Publish app.</li>
+                <li>Under Clients, create a client of type Desktop app and download its file.</li>
+              </ol>
+              <label className="app-btn primary file">
+                {signing ? <Loader2 className="spin" size={18} /> : "Choose the Google file"}
+                <input type="file" accept=".json,application/json" hidden disabled={signing}
+                  onChange={(e) => { void chooseGoogleFile(e.target.files?.[0]); e.target.value = ""; }} />
+              </label>
+            </div>
+          )}
+        </Row>
+
+        <Row n={2} title="Better titles with AI" status={home?.ai ? "Connected" : "Optional, free"} done={Boolean(home?.ai)}>
+          <KeyForm act={act} connected={home?.ai} name="AI titles" path="/ai" min={20}
+            about="Better titles, hooks and descriptions." placeholder="Paste your Google AI key"
+            hint={<>Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a>.</>} />
+        </Row>
+
+        <Row n={3} title="Tags people search for" status={home?.vidiq ? "vidIQ connected" : "Optional"} done={Boolean(home?.vidiq)}>
+          <KeyForm act={act} connected={home?.vidiq} name="vidIQ" path="/vidiq" min={10}
+            about="Titles, hashtags and tags people search for, from vidIQ." placeholder="Paste your vidIQ API key"
+            hint={<>Find it at app.vidiq.com under Account Settings, MCP.</>} />
+        </Row>
+
+        <Row n={4} title="Where do my clips go?">
+          <p>Every clip is saved on the PC that runs Shorts Studio. When YouTube is connected, clips upload as
+            private Shorts. Nothing goes public until you press Make public on a clip.</p>
+        </Row>
+
+        <Row n={5} title="Can I clip any video?">
+          <p>Only videos you own or have permission to use. Each clip credits the channel it came from, but credit alone
+            is not permission.</p>
+        </Row>
+
+        {(isNative() || home?.schedule.managed) && (
+          <Row n={6} title="This device" status={isNative() ? server().replace(/^https?:\/\//, "") : "Signed in"}>
+            {isNative() && <p>This phone is connected to {server().replace(/^https?:\/\//, "")}.</p>}
+            <button className="app-btn ghost" onClick={signOut}><LogOut size={17} /> Sign out</button>
+          </Row>
         )}
-        {needsFile && (
-          <div className="steps">
-            <p className="hint">First time only: YouTube needs a free Google file that lets Shorts Studio upload for you.</p>
-            <ol>
-              <li>Open <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noreferrer">Google Cloud</a> and
-                make a project with any name.</li>
-              <li>Turn on <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank"
-                rel="noreferrer">YouTube Data API v3</a>.</li>
-              <li>In <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noreferrer">Google Auth
-                Platform</a>, fill in the app name and your email, choose External, then on Audience click Publish app.</li>
-              <li>Under Clients, create a client of type Desktop app and download its file.</li>
-            </ol>
-            <label className="app-btn file">
-              {signing ? <Loader2 className="spin" size={18} /> : "Choose the Google file"}
-              <input type="file" accept=".json,application/json" hidden disabled={signing}
-                onChange={(e) => { void chooseGoogleFile(e.target.files?.[0]); e.target.value = ""; }} />
-            </label>
-          </div>
-        )}
-      </section>
-
-      <KeyCard act={act} connected={home?.ai} icon={<Sparkles size={18} />} name="AI titles"
-        about="Better titles, hooks and descriptions. Free." path="/ai" min={20}
-        placeholder="Paste your Google AI key"
-        hint={<>Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a>.</>} />
-
-      <KeyCard act={act} connected={home?.vidiq} icon={<KeyRound size={18} />} name="vidIQ"
-        about="Titles, hashtags and tags people search for. Optional." path="/vidiq" min={10}
-        placeholder="Paste your vidIQ API key" hint={<>Find it at app.vidiq.com under Account Settings, MCP.</>} />
-
-      {isNative() && <p className="hint">Connected to {server().replace(/^https?:\/\//, "")}</p>}
-      {home?.schedule.managed && <button className="app-btn" onClick={signOut}><LogOut size={17} /> Sign out</button>}
-    </>
+      </ol>
+    </section>
   );
 }
 
-type KeyCardProps = {
-  act: Act; connected?: boolean; icon: ReactNode; name: string; about: string;
+function Row({ n, title, status, done, start = false, children }: {
+  n: number; title: string; status?: string; done?: boolean; start?: boolean; children: ReactNode;
+}) {
+  const [open, setOpen] = useState(start);
+  const id = `qa-${n}`;
+  return (
+    <li className={open ? "open" : ""}>
+      <button className="qa-q" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+        <span className="n">{String(n).padStart(2, "0")}</span>
+        <span className="t">{title}{status && <small className={done ? "ok" : ""}>{done && <Check size={13} />} {status}</small>}</span>
+        <span className="plus"><Plus size={18} /></span>
+      </button>
+      {open && <div className="qa-a" id={id}>{children}</div>}
+    </li>
+  );
+}
+
+type KeyFormProps = {
+  act: Act; connected?: boolean; name: string; about: string;
   path: string; min: number; placeholder: string; hint: ReactNode;
 };
 
-function KeyCard({ act, connected, icon, name, about, path, min, placeholder, hint }: KeyCardProps) {
+function KeyForm({ act, connected, name, about, path, min, placeholder, hint }: KeyFormProps) {
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -104,25 +136,25 @@ function KeyCard({ act, connected, icon, name, about, path, min, placeholder, hi
     setBusy(false);
   }
 
+  if (connected && !editing) {
+    return (
+      <>
+        <p>{name} is connected. {about}</p>
+        <button className="app-btn ghost" onClick={() => setEditing(true)}>Change key</button>
+      </>
+    );
+  }
   return (
-    <section className="app-card account">
-      <span className="mark">{icon}</span>
-      <div>
-        <b>{name}</b>
-        <small>{connected ? "Connected" : about}</small>
+    <form className="key-form" onSubmit={save}>
+      <p>{about}</p>
+      <div className="app-add">
+        <input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off"
+          placeholder={placeholder} aria-label={`${name} key`} />
+        <button className="app-btn primary" disabled={busy || key.trim().length < min}>
+          {busy ? <Loader2 className="spin" size={18} /> : "Connect"}
+        </button>
       </div>
-      {connected && !editing ? (
-        <button className="link" onClick={() => setEditing(true)}>Change key</button>
-      ) : (
-        <form onSubmit={save}>
-          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off"
-            placeholder={placeholder} aria-label={`${name} key`} />
-          <button className="app-btn" disabled={busy || key.trim().length < min}>
-            {busy ? <Loader2 className="spin" size={18} /> : "Connect"}
-          </button>
-          <p className="hint">{hint}</p>
-        </form>
-      )}
-    </section>
+      <p className="hint">{hint}</p>
+    </form>
   );
 }

@@ -73,8 +73,8 @@ export default function HeatGraph({ scan, picked, onPeak }: Props) {
         aria-label={`Heat across ${clock(scan.duration)} of video.${best ? ` The hottest moment is at ${clock(best.peak)}.` : ""}`}>
         <defs>
           <linearGradient id="heat-fill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="#2f8bff" stopOpacity="0.45" />
-            <stop offset="100%" stopColor="#2f8bff" stopOpacity="0" />
+            <stop offset="0%" stopColor="#ff2a5f" stopOpacity="0.45" />
+            <stop offset="100%" stopColor="#ff2a5f" stopOpacity="0" />
           </linearGradient>
         </defs>
         {[0, 50, 100].map((value) => (

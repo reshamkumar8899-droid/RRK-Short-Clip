@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import toast from "react-hot-toast";
-import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Loader2, Lock, Scissors, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, Loader2, Lock, Plus, Scissors, Trash2 } from "lucide-react";
 import ClipEditor from "./ClipEditor";
-import { call, mediaUrl, type AppClip, type ClipState, type Home } from "./api";
+import { call, flavor, mediaUrl, type AppClip, type ClipState, type Home } from "./api";
 
 const LABEL: Record<ClipState, string> = {
   ready: "Not uploaded", private: "Private", unlisted: "Unlisted", public: "Public",
@@ -19,6 +19,20 @@ function clock(seconds: number | null): string {
   if (seconds == null) return "";
   const whole = Math.round(seconds);
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+}
+
+/** A card leans toward the pointer, like picking it up. */
+function tilt(event: PointerEvent<HTMLElement>) {
+  if (event.pointerType !== "mouse") return;
+  const box = event.currentTarget.getBoundingClientRect();
+  const x = (event.clientX - box.left) / box.width - 0.5;
+  const y = (event.clientY - box.top) / box.height - 0.5;
+  event.currentTarget.style.setProperty("--ry", `${x * 14}deg`);
+  event.currentTarget.style.setProperty("--rx", `${-y * 12}deg`);
+}
+function untilt(event: PointerEvent<HTMLElement>) {
+  event.currentTarget.style.setProperty("--ry", "0deg");
+  event.currentTarget.style.setProperty("--rx", "0deg");
 }
 
 export default function ClipsTab({ home, openHome }: { home: Home | null; openHome: () => void }) {
@@ -46,9 +60,9 @@ export default function ClipsTab({ home, openHome }: { home: Home | null; openHo
 
   return (
     <>
-      <header className="app-head">
-        <h1>Clips</h1>
-        <p>Watch each clip, then choose who can see it.</p>
+      <header className="app-head big">
+        <h1>Your<br />clips</h1>
+        <p className="micro">Tap a card to watch it, edit it and choose who can see it.</p>
       </header>
       <div className="app-filter" role="group" aria-label="Show">
         {FILTERS.map((item) => (
@@ -71,14 +85,18 @@ export default function ClipsTab({ home, openHome }: { home: Home | null; openHo
       ) : (
         <div className="app-grid">
           {shown.map((clip) => (
-            <button key={clip.filename} className="app-clip" onClick={() => setOpen(clip.filename)}>
+            <button key={clip.filename} className="app-clip" onClick={() => setOpen(clip.filename)}
+              style={{ "--flavor": flavor(clip.filename).bg, "--fink": flavor(clip.filename).ink } as CSSProperties}
+              onPointerMove={tilt} onPointerLeave={untilt}>
+              <b className="name">{clip.title}</b>
               <span className="pic">
                 <img src={mediaUrl(clip.thumb)} alt="" loading="lazy" />
-                <i className={`state ${clip.state}`}>{LABEL[clip.state]}</i>
                 <i className="time">{clock(clip.duration)}</i>
               </span>
-              <b>{clip.title}</b>
-              {clip.source && <small>{clip.source}</small>}
+              <span className="foot">
+                <i className={`state ${clip.state}`}>{LABEL[clip.state]}</i>
+                <span className="plus" aria-hidden="true"><Plus size={16} /></span>
+              </span>
             </button>
           ))}
         </div>

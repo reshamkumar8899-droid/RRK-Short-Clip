@@ -1,7 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
 import toast from "react-hot-toast";
 import { AlertTriangle, Loader2, Play, Plus, X } from "lucide-react";
-import { call, type Act, type Home } from "./api";
+import { call, flavor, type Act, type Home } from "./api";
 
 const shortName = (url: string) =>
   url.replace(/^https?:\/\/(www\.)?youtube\.com\//, "").replace(/^channel\//, "");
@@ -33,65 +33,75 @@ export default function AutoTab({ home, act }: { home: Home | null; act: Act }) 
   const plan = home?.schedule;
   const last = home?.last_run;
 
+  const slots = [6, 12, 24];
+
   return (
     <>
-      <header className="app-head">
-        <h1>Autopilot</h1>
-        <p>New videos from these channels are clipped for you and uploaded as private.</p>
+      <header className="app-head big">
+        <h1>Auto<br />pilot</h1>
+        <p className="micro">New videos from your channels are clipped for you and uploaded as private.</p>
       </header>
 
-      {plan && (
-        <section className="app-card">
-          <div className="row">
-            <div>
-              <b>{`Check every ${plan.hours} hours`}</b>
-              <small>{plan.on ? "Autopilot is on." : "Autopilot is paused."}</small>
-            </div>
-            {(
-              <button role="switch" aria-checked={plan.on} aria-label="Autopilot" className="app-switch"
-                onClick={() => void act(() => call("POST", "/schedule", { on: !plan.on, hours: plan.hours }))}>
-                <i />
-              </button>
-            )}
-          </div>
-          {(
-            <div className="app-filter" role="group" aria-label="How often">
-              {[6, 12, 24].map((hours) => (
-                <button key={hours} className={plan.hours === hours ? "on" : ""} aria-pressed={plan.hours === hours}
-                  onClick={() => void act(() => call("POST", "/schedule", { on: plan.on, hours }))}>
-                  {hours === 24 ? "Once a day" : `${hours} hours`}
-                </button>
-              ))}
-            </div>
-          )}
-          <button className="app-btn" disabled={home.running}
-            onClick={() => void act(() => call("POST", "/run"), "Checking your channels.")}>
-            {home.running ? <><Loader2 className="spin" size={18} /> Working now</> : <><Play size={17} /> Check now</>}
-          </button>
-        </section>
-      )}
+      <section className="pack">
+        <div className="pack-left">
+          <p className="micro">{plan?.on ? "Autopilot is on" : "Autopilot is paused"}</p>
+          <h2 className="stack">
+            Check<br />{plan?.hours === 24 ? "once" : "every"}<br />
+            <span className="outline">{plan?.hours === 24 ? "a day" : `${plan?.hours ?? 12} hours`}</span>
+          </h2>
 
-      <div className="app-sub"><h2>Channels</h2></div>
-      <form className="app-add" onSubmit={add}>
-        <input value={text} onChange={(e) => setText(e.target.value)} placeholder="@channelname or link"
-          aria-label="Channel" autoCapitalize="none" autoCorrect="off" />
-        <button className="app-btn primary" disabled={busy || text.trim().length < 2} aria-label="Add channel">
-          {busy ? <Loader2 className="spin" size={18} /> : <Plus size={20} />}
-        </button>
-      </form>
-      {channels?.length === 0 && <p className="hint">No channels yet. Add one that you own or have permission to clip.</p>}
-      <ul className="app-list">
-        {channels?.map((url) => (
-          <li key={url}>
-            <span className="mark">{shortName(url).replace("@", "").charAt(0).toUpperCase()}</span>
-            <div><b>{shortName(url)}</b></div>
-            <button className="link" disabled={busy} aria-label={`Remove ${shortName(url)}`}
-              onClick={() => void change("/channels/remove", url, "Channel removed.")}>
-              <X size={18} />
+          <p className="micro dim">Your channels</p>
+          <ul className="tiles">
+            {channels?.map((url) => {
+              const name = shortName(url);
+              return (
+                <li key={url} style={{ "--flavor": flavor(url).bg, "--fink": flavor(url).ink } as CSSProperties}>
+                  <span className="letter">{name.replace("@", "").charAt(0).toUpperCase()}</span>
+                  <b>{name}</b>
+                  <button disabled={busy} aria-label={`Remove ${name}`}
+                    onClick={() => void change("/channels/remove", url, "Channel removed.")}><X size={15} /></button>
+                </li>
+              );
+            })}
+          </ul>
+          {channels?.length === 0 && <p className="hint">No channels yet. Add one that you own or have permission to clip.</p>}
+          <form className="app-add" onSubmit={add}>
+            <input value={text} onChange={(e) => setText(e.target.value)} placeholder="@channelname or link"
+              aria-label="Channel" autoCapitalize="none" autoCorrect="off" />
+            <button className="app-btn primary" disabled={busy || text.trim().length < 2} aria-label="Add channel">
+              {busy ? <Loader2 className="spin" size={18} /> : <Plus size={20} />}
             </button>
-          </li>
-        ))}
-      </ul>
+          </form>
+        </div>
+
+        <div className="pack-right">
+          {plan && (
+            <>
+              <div className={`orb${plan.on ? " on" : ""}`}>
+                {slots.map((hours, i) => (
+                  <button key={hours} className={`slot${plan.hours === hours ? " on" : ""}`} aria-pressed={plan.hours === hours}
+                    style={{ "--i": i - 1 } as CSSProperties}
+                    onClick={() => void act(() => call("POST", "/schedule", { on: plan.on, hours }))}>
+                    <b>{hours === 24 ? "1" : hours}</b>
+                    <span>{hours === 24 ? "a day" : "hours"}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="pack-actions">
+                <button role="switch" aria-checked={plan.on} className="app-switch"
+                  onClick={() => void act(() => call("POST", "/schedule", { on: !plan.on, hours: plan.hours }))}>
+                  <i /><span>{plan.on ? "On" : "Off"}</span>
+                </button>
+                <button className="cream" disabled={home.running}
+                  onClick={() => void act(() => call("POST", "/run"), "Checking your channels.")}>
+                  {home.running ? <><Loader2 className="spin" size={18} /> Working now</> : <><Play size={17} /> Check now</>}
+                </button>
+              </div>
+              <p className="micro dim center">Pick how often · switch it on · or check right now</p>
+            </>
+          )}
+        </div>
+      </section>
 
       {last && (
         <>
