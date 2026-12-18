@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Check, Loader2, LogOut, Plus } from "lucide-react";
 import { call, isNative, server, signOut, type Act, type Home } from "./api";
+import StoragePanel from "./StoragePanel";
 
 export default function SettingsTab({ home, act }: { home: Home | null; act: Act }) {
   const [signing, setSigning] = useState(false);
@@ -88,8 +89,12 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
             is not permission.</p>
         </Row>
 
+        <Row n={6} title="Free up space" status="Delete old videos, clips and temporary files">
+          <StoragePanel />
+        </Row>
+
         {(isNative() || home?.schedule.managed) && (
-          <Row n={6} title="This device" status={isNative() ? server().replace(/^https?:\/\//, "") : "Signed in"}>
+          <Row n={7} title="This device" status={isNative() ? server().replace(/^https?:\/\//, "") : "Signed in"}>
             {isNative() && <p>This phone is connected to {server().replace(/^https?:\/\//, "")}.</p>}
             <button className="app-btn ghost" onClick={signOut}><LogOut size={17} /> Sign out</button>
           </Row>

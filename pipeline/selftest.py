@@ -1532,6 +1532,52 @@ def check_download_reuse_and_cleanup():
     return "a finished download is reused; cleanup lists only old files no clip uses"
 
 
+def check_free_up_space():
+    """The storage page counts clips per original, never offers kept files, and clears only temporary files."""
+    import os
+
+    from . import cleanup
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg = _Cfg({"paths": {"out": str(root / "out"), "work": str(root / "work")}})
+        work, out = root / "work", root / "out"
+        for folder in ("downloads", "studio-batches/abc/downloads", "old", "cache", "edit-frames/x", "scans",
+                       "20261101-120000-clip-demo", "20991231-235959-clip-new"):
+            (work / folder).mkdir(parents=True)
+        out.mkdir()
+        used = work / "downloads" / "AAAAAAAAAAA-Big video.mp4"
+        used.write_bytes(b"x" * 300)
+        spare = work / "studio-batches" / "abc" / "downloads" / "BBBBBBBBBBB-Spare.webm"
+        spare.write_bytes(b"x" * 200)
+        fresh = work / "old" / "fresh.mp4"
+        fresh.write_bytes(b"x" * 100)
+        (work / "downloads" / "AAAAAAAAAAA-Big video.fetch.json").write_text("{}", encoding="utf-8")
+        for video in (used, spare):
+            os.utime(video, (1, 1))
+        (out / "a.json").write_text(json.dumps({"source": str(used)}), encoding="utf-8")
+        (out / "b.json").write_text(json.dumps({"source": str(used)}), encoding="utf-8")
+        found = {item["id"]: item for item in cleanup.originals(cfg)}
+        assert set(found) == {"downloads/AAAAAAAAAAA-Big video.mp4", "studio-batches/abc/downloads/BBBBBBBBBBB-Spare.webm",
+                              "old/fresh.mp4"}, found.keys()
+        big = found["downloads/AAAAAAAAAAA-Big video.mp4"]
+        assert (big["title"], big["clips"], big["bytes"], big["recent"]) == ("Big video", 2, 300, False), big
+        assert found["old/fresh.mp4"]["recent"], "a video touched just now is marked in use"
+        (work / "cache" / "transcript-1.json").write_text("{}", encoding="utf-8")
+        (work / "scans" / "s.json").write_text("{}", encoding="utf-8")
+        (work / "edit-frames" / "x" / "f.jpg").write_bytes(b"x" * 50)
+        (work / "check.png").write_bytes(b"x" * 25)
+        (work / "20261101-120000-clip-demo" / "seg.wav").write_bytes(b"x" * 10)
+        os.utime(work / "20261101-120000-clip-demo", (1, 1))
+        (work / "20991231-235959-clip-new" / "seg.wav").write_bytes(b"x")
+        assert cleanup.temp_bytes(cfg) == 85, cleanup.temp_bytes(cfg)
+        assert cleanup.clear_temp(cfg) == 85
+        assert not (work / "20261101-120000-clip-demo").exists() and (work / "20991231-235959-clip-new").exists()
+        assert (work / "cache" / "transcript-1.json").exists() and (work / "scans" / "s.json").exists(), "kept files"
+        assert used.exists() and spare.exists(), "clearing temporary files never deletes videos"
+    return "originals are counted per clip; temporary files are cleared; transcripts, scans and videos are kept"
+
+
 def _auto_cfg(tmp, **auto_settings):
     cfg = _queue_cfg(tmp, publish={"youtube": {"daily_limit": 6}})
     cfg.data["auto"] = {"channels_file": str(Path(tmp) / "channels.txt"), "live": False, **auto_settings}
@@ -5364,6 +5410,7 @@ CHECKS: list[tuple[str, object]] = [
     ("heat graph and moments", check_heat_moments),
     ("clip editor", check_clip_editor),
     ("cover maker", check_cover_maker),
+    ("free up space", check_free_up_space),
     ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),

@@ -320,3 +320,12 @@ export interface CoverOpen {
   saved: boolean;
   file_url: string;
 }
+
+/** What Shorts Studio keeps on this PC. */
+export interface Storage {
+  free: number;
+  temp: number;
+  busy: boolean;
+  originals: { id: string; title: string; bytes: number; modified: number; clips: number; recent: boolean }[];
+  clips: { filename: string; title: string; thumb: string; bytes: number; modified: number; uploaded: boolean }[];
+}
