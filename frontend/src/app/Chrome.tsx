@@ -63,6 +63,11 @@ export function Intro() {
 }
 
 /** The red band at the bottom of every page, with giant outlined words. */
+/** The maker's name, in the bottom right corner of every page. */
+export function MadeBy() {
+  return <p className="corner-credit" aria-hidden="true">Made by <b>Resham_RRK</b></p>;
+}
+
 export function Footer({ go }: { go: (page: "home" | "clips" | "auto" | "settings") => void }) {
   return (
     <footer className="app-foot">

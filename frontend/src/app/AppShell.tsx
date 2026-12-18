@@ -7,7 +7,7 @@ import ClipsTab from "./ClipsTab";
 import AutoTab from "./AutoTab";
 import SettingsTab from "./SettingsTab";
 import MomentsView from "./MomentsView";
-import { Footer, Intro } from "./Chrome";
+import { Footer, MadeBy, Intro } from "./Chrome";
 import "./app.css";
 
 type Tab = "home" | "clips" | "auto" | "settings";
@@ -89,6 +89,7 @@ function SignIn({ onDone }: { onDone: () => void }) {
           {busy && <Loader2 className="spin" size={18} />} Sign in
         </button>
       </form>
+      <MadeBy />
     </main>
   );
 }
@@ -255,6 +256,7 @@ export default function AppShell() {
         )}
       </main>
       <Footer go={go} />
+      <MadeBy />
     </div>
   );
 }
