@@ -1532,6 +1532,61 @@ def check_download_reuse_and_cleanup():
     return "a finished download is reused; cleanup lists only old files no clip uses"
 
 
+def check_before_you_post():
+    """The before-you-post check stops what can't be posted and asks about everything that needs a person."""
+    from . import precheck
+
+    meta = {"title": "Big win", "description": "Nice #shorts #gta", "channel": "Some Creator", "credit": "@Some Creator",
+            "source_url": "https://youtu.be/x", "transcript": " ".join(["word"] * 60), "duration": 30}
+    talk = [-20.0] * 60
+
+    def levels(items):
+        return {item["id"]: item["level"] for item in items}
+
+    items = precheck.run(meta, title="Big win", description=meta["description"], duration=30, size=(1080, 1920),
+                         levels=talk, permissions={})
+    found = levels(items)
+    assert found["permission"] == "warn" and found["credit"] == "warn" and found["reuse"] == "warn", found
+    assert found["length"] == "ok" and found["title"] == "ok" and found["music"] == "ok", found
+    assert precheck.summary(items)["stops"] == 0
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Path(tmp) / "permissions.json"
+        precheck.save_permission(store, "@Some  Creator", "yes")
+        assert precheck.load_permissions(store)["somecreator"]["answer"] == "yes"
+        credited = precheck.add_credit(meta["description"], meta)
+        items = precheck.run({**meta, "cover_file": "c.jpg"}, title="Big win", description=credited, duration=30,
+                             size=(1080, 1920), levels=talk, permissions=precheck.load_permissions(store))
+        found = levels(items)
+        assert found["permission"] == "ok" and found["credit"] == "ok" and found["reuse"] == "ok", found
+        precheck.save_permission(store, "", "own", clip="a.mp4")
+        assert precheck.load_permissions(store)["clip:a.mp4"]["answer"] == "own"
+        try:
+            precheck.save_permission(store, "", "yes")
+            raise AssertionError("a permission needs a channel or a clip")
+        except ValueError:
+            pass
+    long = precheck.run({**meta, "silent_scenes": [2]}, title="", description="#a " * 70, duration=200,
+                        size=(1920, 1080), levels=talk, permissions={})
+    found = levels(long)
+    assert found["length"] == "stop" and found["title"] == "stop" and found["blocked"] == "stop", found
+    assert found["shape"] == "warn" and found["hashtags"] == "warn", found
+    assert precheck.summary(long)["text"].startswith("Fix 3 things"), precheck.summary(long)
+    named = levels(precheck.run(meta, title="20261116-231247 clip3", description="", duration=30, size=None,
+                                levels=talk, permissions={}))
+    assert named["title"] == "warn" and named["hashtags"] == "tip", named
+    quiet_talk = {**meta, "transcript": "hey"}
+    assert precheck.music_guess(quiet_talk, [-18.0] * 60, 30)[0], "loud sound with almost no talking looks like music"
+    assert precheck.music_guess({**meta, "title": "Best song remix"}, talk, 30)[0]
+    assert not precheck.music_guess(meta, [-18.0, -50.0] * 30, 30)[0]
+    unknown = levels(precheck.run({**meta, "channel": "unknown", "source_url": ""}, title="Big win",
+                                  description="x", duration=30, size=None, levels=talk, permissions={}))
+    assert unknown["permission"] == "warn" and "credit" not in unknown, unknown
+    mine = levels(precheck.run({**meta, "channel": "", "source_url": ""}, title="Big win", description="x", duration=30,
+                               size=None, levels=talk, permissions={}, uploaded_by_you=True))
+    assert mine["permission"] == "ok" and "reuse" not in mine, mine
+    return "too long, no title and blocked videos stop; permission is saved per channel or clip; music is guessed"
+
+
 def check_free_up_space():
     """The storage page counts clips per original, never offers kept files, and clears only temporary files."""
     import os
@@ -5411,6 +5466,7 @@ CHECKS: list[tuple[str, object]] = [
     ("clip editor", check_clip_editor),
     ("cover maker", check_cover_maker),
     ("free up space", check_free_up_space),
+    ("before you post", check_before_you_post),
     ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),

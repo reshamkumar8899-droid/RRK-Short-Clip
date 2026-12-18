@@ -329,3 +329,18 @@ export interface Storage {
   originals: { id: string; title: string; bytes: number; modified: number; clips: number; recent: boolean }[];
   clips: { filename: string; title: string; thumb: string; bytes: number; modified: number; uploaded: boolean }[];
 }
+
+/** One line of the before-you-post check. */
+export interface CheckItem {
+  id: string;
+  level: "stop" | "warn" | "tip" | "ok";
+  title: string;
+  detail: string;
+  action: "" | "permission" | "credit" | "edit" | "cover";
+}
+
+export interface CheckResult {
+  items: CheckItem[];
+  summary: { stops: number; warns: number; text: string };
+  channel: string;
+}

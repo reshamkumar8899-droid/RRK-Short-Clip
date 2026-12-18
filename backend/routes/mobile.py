@@ -385,6 +385,10 @@ def publish(filename: str, body: Publish):
     account = list_platforms()["youtube"]
     if not account:
         raise HTTPException(400, "Connect YouTube first.")
+    if body.privacy == "public":
+        from routes.precheck import refuse_if_blocked
+
+        refuse_if_blocked(path, body.title, body.description)
     meta = _save_text(path, body)
     tags, total = [], 0
     for tag in meta.get("tags") or []:

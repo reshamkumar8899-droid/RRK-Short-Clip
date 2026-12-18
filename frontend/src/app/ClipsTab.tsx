@@ -4,7 +4,8 @@ import toast from "react-hot-toast";
 import { ArrowLeft, Copy, Download, ExternalLink, Film, Globe, HardDrive, Image as ImageIcon, Loader2, Lock, Plus, Scissors, Trash2 } from "lucide-react";
 import ClipEditor from "./ClipEditor";
 import CoverMaker from "./CoverMaker";
-import { call, flavor, mediaUrl, type AppClip, type ClipState, type Home } from "./api";
+import PostCheck from "./PostCheck";
+import { call, flavor, mediaUrl, type AppClip, type CheckResult, type ClipState, type Home } from "./api";
 
 const LABEL: Record<ClipState, string> = {
   ready: "Not uploaded", private: "Private", unlisted: "Unlisted", public: "Public",
@@ -130,6 +131,7 @@ function Detail({ clip, youtube, close, changed, openOther }: DetailProps) {
   const [description, setDescription] = useState(clip.description);
   const [busy, setBusy] = useState("");
   const [confirm, setConfirm] = useState<"public" | "delete" | "">("");
+  const [check, setCheck] = useState<CheckResult | null>(null);
   const uploaded = ["private", "unlisted", "public"].includes(clip.state);
   const edited = title !== clip.title || description !== clip.description;
   const path = `/clips/${encodeURIComponent(clip.filename)}`;
@@ -202,14 +204,30 @@ function Detail({ clip, youtube, close, changed, openOther }: DetailProps) {
           {clip.tags.length > 0 && <p className="tags">{clip.tags.map((tag) => <span key={tag}>{tag}</span>)}</p>}
           {uploaded && <p className="hint">This clip is on YouTube. Change its text in YouTube Studio.</p>}
 
+          {clip.state !== "public" && (
+            <PostCheck filename={clip.filename} title={title} description={description} canWrite={!uploaded}
+              setDescription={setDescription} openEdit={() => setEditing(true)} openCover={() => setCovering(true)}
+              onResult={setCheck} />
+          )}
+
           {confirm === "public" && (
             <div className="app-confirm">
-              <p>
-                <b>Make this Short public{youtube ? ` on ${youtube}` : ""}?</b>
-                Everyone can watch it. Check that you are allowed to use this video.
-              </p>
+              {check?.summary.stops ? (
+                <p><b>Fix {check.summary.stops === 1 ? "this" : "these"} first</b>
+                  {check.items.filter((i) => i.level === "stop").map((i) => i.title).join(". ")}.</p>
+              ) : (
+                <p>
+                  <b>Make this Short public{youtube ? ` on ${youtube}` : ""}?</b>
+                  Everyone can watch it.
+                  {check?.summary.warns ? ` ${check.summary.warns} thing${check.summary.warns > 1 ? "s" : ""} in Before you post still need a look.` : ""}
+                </p>
+              )}
               <button className="app-btn" onClick={() => setConfirm("")}>Cancel</button>
-              <button className="app-btn primary" onClick={() => publish("public")}>Make public</button>
+              {!check?.summary.stops && (
+                <button className="app-btn primary" onClick={() => publish("public")}>
+                  {check?.summary.warns ? "Make public anyway" : "Make public"}
+                </button>
+              )}
             </div>
           )}
           {confirm === "delete" && (

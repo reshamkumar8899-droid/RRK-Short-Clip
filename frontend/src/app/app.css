@@ -817,3 +817,31 @@
 @media (min-width: 860px) { .storage-go { bottom: 20px; } }
 .app-filter .free-space { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; color: #fff; background: var(--ink); }
 .app-filter .free-space:hover { background: #2c2a28; }
+
+/* ---- Before you post (on the dark clip sheet) */
+.post-check { display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 20px; background: var(--surface); border: 1px solid var(--line2); }
+.post-check.stop { border-color: rgb(255 107 107 / 0.55); }
+.post-check.warn { border-color: rgb(251 191 36 / 0.45); }
+.post-check.ok { border-color: rgb(74 222 128 / 0.45); }
+.post-check header { display: flex; align-items: center; gap: 12px; }
+.post-check header > svg { flex: none; width: 28px; height: 28px; }
+.post-check header span { display: flex; flex-direction: column; }
+.post-check header small { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+.post-check header b { font-size: 17px; }
+.post-check.stop header > svg, .post-check li.stop > svg { color: var(--danger); }
+.post-check.warn header > svg, .post-check li.warn > svg { color: var(--warn); }
+.post-check.ok header > svg, .post-check li.ok > svg { color: var(--ok); }
+.post-check li.tip > svg { color: var(--muted); }
+.post-check ul { display: flex; flex-direction: column; }
+.post-check li { display: flex; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+.post-check li > svg { flex: none; margin-top: 2px; }
+.post-check li div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.post-check li b { font-size: 14.5px; font-weight: 650; }
+.post-check li p { font-size: 13.5px; color: var(--text2); }
+.pc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.pc-actions .app-btn { min-height: 36px; padding: 0 14px; font-size: 13.5px; }
+.pc-more { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 36px; font-size: 13.5px; font-weight: 600; color: var(--text2); }
+.pc-more svg { transition: transform 0.2s; }
+.pc-more svg.up { transform: rotate(180deg); }
+.pc-good li { padding: 7px 0; }
+.post-check .pc-actions .app-btn { flex: 0 0 auto; width: auto; }
