@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, ArrowRight, Check, ClipboardPaste, Clock, Loader2, RotateCw, Upload } from "lucide-react";
 import toast from "react-hot-toast";
 import { call, sendVideo, type Act, type Home, type QueueStatus } from "./api";
+import FilmStrip from "./FilmStrip";
 
 const STATUS: Record<QueueStatus, string> = {
   waiting: "Waiting", working: "Working", done: "Done", failed: "Failed", expired: "Skipped",
@@ -67,9 +68,10 @@ export default function HomeTab({ home, act, shared, clearShared, openClips, ope
 
   return (
     <>
-      <header className="app-head">
-        <h1>Create Shorts</h1>
-        <p>Add a video. The best moments come back as captioned Shorts.</p>
+      <FilmStrip count={home?.counts.clips} />
+      <header className="app-head hero">
+        <h1>Turn a long video into Shorts</h1>
+        <p>Paste a link. The best moments come back as captioned clips for you to check.</p>
       </header>
 
       <form className="app-card create" onSubmit={add}>

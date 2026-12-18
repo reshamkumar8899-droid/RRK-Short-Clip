@@ -31,7 +31,7 @@ function Logo() {
   return (
     <span className="app-logo">
       <img src="/icon.svg" alt="" width={32} height={32} />
-      <span>RRK Clips</span>
+      <span>Shorts Studio</span>
     </span>
   );
 }
