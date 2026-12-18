@@ -135,7 +135,7 @@ starts one run, with no window:
 4. it uploads every clip to YouTube as **private** and shows a notification. Review each clip and make
    it public yourself, in YouTube Studio or Web Studio.
 
-Connect YouTube once in **Web Studio -> Publish a clip**. Until then clips are still made and wait.
+Connect YouTube once: choose `7` in `Auto Clips.bat` (or use **Web Studio -> Publish a clip**). Until then clips are still made and wait. The menu shows when the sign-in has expired.
 While the Google app is in *Testing* mode that sign-in expires after 7 days, so publish the app on the
 [Audience page](https://console.cloud.google.com/auth/audience) to keep it working unattended.
 
@@ -150,6 +150,7 @@ turns it off.
 | Command | What it does |
 |---|---|
 | `run.py auto vidiq` | connect vidIQ |
+| `run.py auto youtube` | sign in to YouTube for the private uploads |
 | `run.py auto link "<video link>"` | clip that video now |
 | `run.py auto add @name` / `remove @name` | edit the channel list |
 | `run.py auto on` / `off` | start or stop the schedule (`--every 12 --at 09:00`) |

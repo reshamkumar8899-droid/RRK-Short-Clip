@@ -1642,6 +1642,40 @@ def check_auto_run():
     return "each video is clipped once; clips upload as private and survive an outage"
 
 
+def check_auto_youtube():
+    from unittest.mock import patch
+
+    from . import auto, studio_publish
+
+    class RefreshError(Exception):
+        pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _auto_cfg(tmp)
+        assert auto.youtube_state(cfg).startswith("NOT connected"), "no account file"
+        path = studio_publish.account_path(cfg, "youtube")
+        path.write_text(json.dumps({"id": "UC1", "name": "RRK Shorts", "credentials": {}}), encoding="utf-8")
+        with patch.object(studio_publish, "youtube_credentials", return_value=object()):
+            assert auto.youtube_state(cfg) == "connected (RRK Shorts)"
+        with patch.object(studio_publish, "youtube_credentials", side_effect=RefreshError("invalid_grant")):
+            assert "EXPIRED" in auto.youtube_state(cfg) and "7" in auto.youtube_state(cfg)
+        with patch.object(studio_publish, "youtube_credentials", side_effect=OSError("offline")):
+            assert "could not check" in auto.youtube_state(cfg)
+        with patch.object(studio_publish, "connect", side_effect=TimeoutError("browser closed")):
+            try:
+                auto.connect_youtube(cfg)
+                raise AssertionError("a failed sign-in must be reported")
+            except auto.AutoError as exc:
+                assert "7" in str(exc)
+        with patch("builtins.input", side_effect=["7", "0"]), patch.object(auto, "show_status"), \
+                patch.object(auto, "connect_youtube") as connect:
+            auto.menu(cfg)
+        assert connect.call_count == 1, "menu option 7 connects YouTube"
+        reason = auto._upload_problem(cfg, {}, RefreshError("invalid_grant"), {})
+        assert "choose 7" in reason, reason
+    return "status shows connected / expired / offline; menu 7 and a failed sign-in are handled"
+
+
 def check_auto_links():
     from unittest.mock import patch
 
@@ -5196,6 +5230,7 @@ CHECKS: list[tuple[str, object]] = [
     ("auto finds new videos", check_auto_discovers_new),
     ("auto run", check_auto_run),
     ("auto pasted links", check_auto_links),
+    ("auto youtube connection", check_auto_youtube),
     ("vidiq metadata", check_vidiq),
     ("b-roll pixabay picker", check_pixabay_picker),
     ("b-roll without keys", check_no_keys_means_no_network),

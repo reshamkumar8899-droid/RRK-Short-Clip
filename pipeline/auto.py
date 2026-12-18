@@ -387,7 +387,7 @@ def upload_waiting(cfg, memory: Memory) -> str:
         return ""
     path = studio_publish.account_path(cfg, "youtube")
     if not path.is_file():
-        return "YouTube is not connected. Open Web Studio and connect it under 'Publish a clip'."
+        return "YouTube is not connected. Open Auto Clips and choose 7 to connect it."
     account = json.loads(path.read_text(encoding="utf-8"))
     for item in waiting:
         video = Path(item["file"])
@@ -434,7 +434,7 @@ def _upload_problem(cfg, body: dict, exc: Exception, item: dict) -> str:
 
     text = redact(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)[:300]
     if type(exc).__name__ == "RefreshError":
-        return "the Google sign-in expired. Open Web Studio, disconnect YouTube and connect it again."
+        return "the Google sign-in expired. Open Auto Clips and choose 7 to connect YouTube again."
     if "daily limit" in text or "daily YouTube API quota" in text:
         # Google refused it outright, so it was certainly not posted.
         with contextlib.suppress(Exception):
@@ -774,12 +774,43 @@ def next_run() -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+def youtube_state(cfg) -> str:
+    """One line on the YouTube connection: whether uploads will work right now."""
+    path = studio_publish.account_path(cfg, "youtube")
+    if not path.is_file():
+        return "NOT connected - choose 7 to connect it"
+    try:
+        account = json.loads(path.read_text(encoding="utf-8"))
+        name = account.get("name") or "your channel"
+    except (OSError, ValueError):
+        return "NOT connected - choose 7 to connect it"
+    try:
+        studio_publish.youtube_credentials(account, path, timeout=10)
+    except Exception as exc:  # noqa: BLE001 - only the kind of failure matters here
+        if type(exc).__name__ == "RefreshError":
+            return f"sign-in EXPIRED ({name}) - choose 7 to connect it again"
+        return f"connected ({name}), could not check it now"
+    return f"connected ({name})"
+
+
+def connect_youtube(cfg) -> None:
+    """Sign in to YouTube in the browser and keep the connection for automatic uploads."""
+    print("Your browser opens. Choose the Google account and the YouTube channel the clips go to,")
+    print("then allow access. Clips are always uploaded as private.")
+    try:
+        account = studio_publish.connect(cfg, "youtube", {})
+    except ValueError as exc:
+        raise AutoError(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - a closed browser or no internet must not end the menu
+        raise AutoError(f"YouTube was not connected ({type(exc).__name__}). Choose 7 to try again.") from exc
+    print(f"YouTube is connected: {account['name']}")
+
+
 def show_status(cfg) -> None:
     memory = Memory(cfg)
     upcoming = next_run()
-    connected = studio_publish.account_path(cfg, "youtube").is_file()
     print(f"schedule : {'on, next run ' + upcoming if upcoming else 'off'}")
-    print(f"YouTube  : {'connected' if connected else 'NOT connected - connect it in Web Studio'}")
+    print(f"YouTube  : {youtube_state(cfg)}")
     print(f"vidIQ    : {'connected' if vidiq.key() else 'not connected - titles come from the AI only'}")
     channels = read_channels(cfg)
     print(f"channels : {len(channels) or 'none yet'}")
@@ -828,7 +859,7 @@ def menu(cfg) -> None:
         print("\nPaste a video link to clip it now, or choose:\n\n"
               "1  add a channel\n2  remove a channel\n3  run now\n"
               "4  turn the schedule on (every 12 hours)\n5  turn the schedule off\n"
-              "6  connect vidIQ (titles, tags and hashtags)\n0  exit")
+              "6  connect vidIQ (titles, tags and hashtags)\n7  connect YouTube\n0  exit")
         choice = input("\n> ").strip()
         try:
             if "." in choice or "/" in choice:
@@ -845,6 +876,8 @@ def menu(cfg) -> None:
                 print("schedule is off" if turn_off() else "it was not on")
             elif choice == "6":
                 connect_vidiq()
+            elif choice == "7":
+                connect_youtube(cfg)
             elif choice == "0":
                 return
         except (AutoError, fetch.FetchError, vidiq.VidiqError) as exc:

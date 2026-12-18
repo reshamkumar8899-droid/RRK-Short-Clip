@@ -495,6 +495,8 @@ def cmd_auto(cfg, args) -> int:
             print("queued", auto.add_file(cfg, args.item) if args.uploaded else auto.add_link(cfg, args.item))
         elif args.action == "vidiq":
             auto.connect_vidiq()
+        elif args.action == "youtube":
+            auto.connect_youtube(cfg)
         elif args.action == "link":
             auto.clip_now(cfg, args.url)
         elif args.action == "add":
@@ -628,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--at", default="09:00", metavar="HH:MM", help="time of the first run of the day")
     asub.add_parser("off", help="stop running automatically")
     asub.add_parser("vidiq", help="connect vidIQ with an API key (titles, tags, hashtags)")
+    asub.add_parser("youtube", help="sign in to YouTube for the private uploads")
 
     p = sub.add_parser("cleanup", help="list downloaded videos that no clip uses any more")
     p.add_argument("--delete", action="store_true", help="delete them (default: only list)")

@@ -65,12 +65,14 @@ def connect(cfg, platform, body):
     return {"name": account["name"], "id": account["id"]}
 
 
-def youtube_credentials(account, path):
+def youtube_credentials(account, path, timeout=None):
+    from functools import partial
+
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     creds = Credentials.from_authorized_user_info(account["credentials"], YT_SCOPES)
     if not creds.valid:
-        creds.refresh(Request())
+        creds.refresh(partial(Request(), timeout=timeout) if timeout else Request())
         account["credentials"] = json.loads(creds.to_json())
         save_account(path, account)
     return creds
