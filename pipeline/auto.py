@@ -387,7 +387,7 @@ def upload_waiting(cfg, memory: Memory) -> str:
         return ""
     path = studio_publish.account_path(cfg, "youtube")
     if not path.is_file():
-        return "YouTube is not connected. Open Auto Clips and choose 7 to connect it."
+        return "YouTube is not connected. Open Shorts Studio, go to Settings and connect YouTube."
     account = json.loads(path.read_text(encoding="utf-8"))
     for item in waiting:
         video = Path(item["file"])
@@ -434,7 +434,7 @@ def _upload_problem(cfg, body: dict, exc: Exception, item: dict) -> str:
 
     text = redact(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)[:300]
     if type(exc).__name__ == "RefreshError":
-        return "the Google sign-in expired. Open Auto Clips and choose 7 to connect YouTube again."
+        return "the Google sign-in expired. Open Shorts Studio, go to Settings and connect YouTube again."
     if "daily limit" in text or "daily YouTube API quota" in text:
         # Google refused it outright, so it was certainly not posted.
         with contextlib.suppress(Exception):
@@ -608,7 +608,7 @@ def run(cfg, links_only: bool = False) -> dict:
                 problems.append(f"{memory.videos[key]['title'] or key}: {memory.videos[key]['problem']}")
             stopped = upload_waiting(cfg, memory) or stopped
         if not (channels or tried or problems or links_only):
-            problems.append("nothing to do: paste a video link or add a channel in Auto Clips.bat")
+            problems.append("nothing to do: paste a video link or add a channel in Shorts Studio")
 
         live: list[str] = []
         for url in channels:
@@ -852,7 +852,7 @@ def connect_vidiq(api_key: str = "") -> None:
 
 
 def menu(cfg) -> None:
-    """The double-click menu (Auto Clips.bat)."""
+    """The text menu (run.py auto menu)."""
     while True:
         print("\n=== Shorts Studio - automatic clips ===\n")
         show_status(cfg)

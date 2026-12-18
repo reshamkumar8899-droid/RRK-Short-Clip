@@ -113,6 +113,8 @@ export interface Home {
   youtube: { id: string; name: string } | null;
   vidiq: boolean;
   schedule: { on: boolean; hours: number; managed: boolean };
+  pc?: boolean;
+  google_file?: boolean;
 }
 
 export type ClipState = "ready" | "private" | "unlisted" | "public" | "check" | "failed";

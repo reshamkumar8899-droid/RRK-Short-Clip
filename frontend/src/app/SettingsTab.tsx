@@ -6,6 +6,27 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [signing, setSigning] = useState(false);
+
+  async function connectYouTube(client?: unknown) {
+    setSigning(true);
+    await act(() => call("POST", "/youtube", client ? { client } : undefined), "YouTube is connected.");
+    setSigning(false);
+  }
+
+  async function chooseGoogleFile(file: File | undefined) {
+    if (!file) return;
+    let client: unknown;
+    try {
+      client = JSON.parse(await file.text());
+    } catch {
+      await act(() => Promise.reject(new Error("That is not the right file. Choose the .json file from Google.")));
+      return;
+    }
+    await connectYouTube(client);
+  }
+
+  const needsFile = Boolean(home?.pc && !home.youtube && !home.google_file);
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -29,11 +50,36 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
         <div>
           <b>YouTube</b>
           <small>
-            {!home ? "Checking…" : home.youtube ? home.youtube.name
-              : "To connect, open Web Studio on your PC and choose Publish a clip."}
+            {!home ? "Checking…" : signing ? "Finish the sign-in in your browser…" : home.youtube ? home.youtube.name
+              : home.pc ? "Connect the channel your clips go to. They are always uploaded as private."
+              : "Connect YouTube on the PC that runs Shorts Studio."}
           </small>
         </div>
-        {home?.youtube && <i className="state public"><Check size={13} /> Connected</i>}
+        {home?.youtube && !signing && <i className="state public"><Check size={13} /> Connected</i>}
+        {home?.pc && !needsFile && (
+          <button className={home.youtube ? "link" : "app-btn"} disabled={signing} onClick={() => void connectYouTube()}>
+            {signing ? <Loader2 className="spin" size={18} /> : home.youtube ? "Connect again" : "Connect YouTube"}
+          </button>
+        )}
+        {needsFile && (
+          <div className="steps">
+            <p className="hint">First time only: YouTube needs a free Google file that lets Shorts Studio upload for you.</p>
+            <ol>
+              <li>Open <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noreferrer">Google Cloud</a> and
+                make a project with any name.</li>
+              <li>Turn on <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank"
+                rel="noreferrer">YouTube Data API v3</a>.</li>
+              <li>In <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noreferrer">Google Auth
+                Platform</a>, fill in the app name and your email, choose External, then on Audience click Publish app.</li>
+              <li>Under Clients, create a client of type Desktop app and download its file.</li>
+            </ol>
+            <label className="app-btn file">
+              {signing ? <Loader2 className="spin" size={18} /> : "Choose the Google file"}
+              <input type="file" accept=".json,application/json" hidden disabled={signing}
+                onChange={(e) => { void chooseGoogleFile(e.target.files?.[0]); e.target.value = ""; }} />
+            </label>
+          </div>
+        )}
       </section>
 
       <section className="app-card account">

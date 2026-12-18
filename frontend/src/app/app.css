@@ -172,6 +172,10 @@
 .app-card.account form { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 9px; }
 .app-card.account form input { flex: 1; }
 .app-card.account .hint { flex-basis: 100%; }
+.app-card.account .steps { flex-basis: 100%; display: grid; gap: 10px; }
+.app-card.account .steps ol { margin: 0; padding-left: 20px; list-style: decimal; display: grid; gap: 6px; font-size: 14px; }
+.app-card.account .steps a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.app-card.account .file { cursor: pointer; justify-self: start; }
 
 .app-signin { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: var(--color-paper); }
 .app-signin form { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 360px; }

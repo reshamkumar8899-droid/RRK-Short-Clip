@@ -1,0 +1,58 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: python -m pip install -r requirements.txt -r backend/requirements.txt
+      - name: Self-test
+        run: python run.py selftest
+
+  install:
+    # The one-command install, then a first start, the way a new user does it.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: FFmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: Install with the one command
+        shell: powershell
+        run: |
+          $env:SHORTS_STUDIO_NO_START = '1'
+          $env:SHORTS_STUDIO_DIR = "$env:RUNNER_TEMP\Shorts Studio"
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          # Test this commit's files, not the ones on master.
+          Copy-Item -Recurse -Force * $env:SHORTS_STUDIO_DIR
+          if (-not (Test-Path "$env:SHORTS_STUDIO_DIR\Start Shorts Studio.cmd")) { throw 'not installed' }
+      - name: First start
+        shell: powershell
+        run: |
+          $dir = "$env:RUNNER_TEMP\Shorts Studio"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\scripts\prepare.ps1"
+          if ($LASTEXITCODE) { throw 'prepare failed' }
+          $server = Start-Process -PassThru -WorkingDirectory "$dir\backend" -FilePath "$dir\.venv\Scripts\python.exe" `
+            -ArgumentList '-m', 'uvicorn', 'main:app', '--host', '127.0.0.1', '--port', '8000'
+          $ok = $false
+          foreach ($i in 1..60) {
+            try { $r = Invoke-RestMethod -TimeoutSec 2 'http://127.0.0.1:8000/api/studio/platforms'; $ok = $true; break } catch { Start-Sleep 2 }
+          }
+          if (-not $ok) { throw 'the server did not start' }
+          $page = Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8000/app'
+          if ($page.Content -notmatch '<div id="root">') { throw 'the dashboard did not load' }
+          Stop-Process -Id $server.Id -Force

@@ -90,7 +90,7 @@ async def health():
 # ------------------------------------------------------------------- web frontend
 # Serve the built Vite app from the same origin, so the studio needs one process
 # (uvicorn) instead of a separate dev server. Run `npm run build` in frontend/
-# after changing the UI; Web Studio.bat does that automatically when dist/ is
+# after changing the UI; Start Shorts Studio.cmd does that when dist/ is
 # missing.
 
 DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"

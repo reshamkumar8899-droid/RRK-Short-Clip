@@ -44,19 +44,17 @@ export default function AutoTab({ home, act }: { home: Home | null; act: Act }) 
         <section className="app-card">
           <div className="row">
             <div>
-              <b>{plan.managed ? `Check every ${plan.hours} hours` : "Runs on this PC"}</b>
-              <small>
-                {!plan.managed ? "Set the times in Auto Clips on the PC." : plan.on ? "Autopilot is on." : "Autopilot is paused."}
-              </small>
+              <b>{`Check every ${plan.hours} hours`}</b>
+              <small>{plan.on ? "Autopilot is on." : "Autopilot is paused."}</small>
             </div>
-            {plan.managed && (
+            {(
               <button role="switch" aria-checked={plan.on} aria-label="Autopilot" className="app-switch"
                 onClick={() => void act(() => call("POST", "/schedule", { on: !plan.on, hours: plan.hours }))}>
                 <i />
               </button>
             )}
           </div>
-          {plan.managed && (
+          {(
             <div className="app-filter" role="group" aria-label="How often">
               {[6, 12, 24].map((hours) => (
                 <button key={hours} className={plan.hours === hours ? "on" : ""} aria-pressed={plan.hours === hours}

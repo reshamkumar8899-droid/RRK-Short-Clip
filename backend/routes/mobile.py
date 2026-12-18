@@ -108,12 +108,12 @@ def _progress() -> dict:
 # ----------------------------------------------------------------------- running it
 
 
-def _auto(*args: str, stdin: str | None = None) -> str:
+def _auto(*args: str, stdin: str | None = None, timeout: int = 120) -> str:
     """One quick `run.py auto` command. Its last line is the answer."""
     try:
         p = subprocess.run(
             [_python(), "-X", "utf8", "run.py", "auto", *args], cwd=ROOT, input=stdin,
-            capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "That took too long. Try again.") from None
@@ -153,7 +153,22 @@ def _work_queue(everything: bool = False) -> None:
 
 
 def _schedule() -> dict:
-    return {"on": True, "hours": 12, "last": 0.0} | _read(_work("auto") / "schedule.json", {})
+    plan = {"on": True, "hours": 12, "last": 0.0} | _read(_work("auto") / "schedule.json", {})
+    if not settings.server_mode:
+        plan["on"] = _pc_schedule_on()
+    return plan
+
+
+_pc_schedule = {"at": 0.0, "on": False}
+
+
+def _pc_schedule_on() -> bool:
+    """On a PC, Windows Task Scheduler starts the runs. Asking it is slow, so the answer is kept a minute."""
+    if time.time() - _pc_schedule["at"] > 60:
+        from pipeline import auto
+
+        _pc_schedule.update(at=time.time(), on=bool(auto.next_run()))
+    return _pc_schedule["on"]
 
 
 def scheduler() -> None:
@@ -217,6 +232,8 @@ def home():
         "youtube": list_platforms()["youtube"],
         "vidiq": _has_key("VIDIQ_API_KEY"),
         "schedule": {"on": plan["on"], "hours": plan["hours"], "managed": settings.server_mode},
+        "pc": not settings.server_mode,
+        "google_file": _google_file().is_file(),
     }
 
 
@@ -442,11 +459,43 @@ class Schedule(BaseModel):
 
 @router.post("/schedule")
 def set_schedule(body: Schedule):
-    if not settings.server_mode:
-        raise HTTPException(400, "On this PC the schedule is set in Auto Clips.bat.")
     plan = _schedule() | body.model_dump()
+    if not settings.server_mode:
+        # Windows Task Scheduler runs it, so it also works while the dashboard is closed.
+        if body.on:
+            _auto("on", "--every", str(body.hours))
+        else:
+            _auto("off")
+        _pc_schedule.update(at=time.time(), on=body.on)
     _write(_work("auto") / "schedule.json", plan)
-    return {"on": plan["on"], "hours": plan["hours"], "managed": True}
+    return {"on": plan["on"], "hours": plan["hours"], "managed": settings.server_mode}
+
+
+def _google_file() -> Path:
+    return _load_cfg().file("upload.client_secrets", "secrets/client_secret.json")
+
+
+class YouTubeSetup(BaseModel):
+    client: dict | None = None
+
+
+@router.post("/youtube")
+def connect_youtube(body: YouTubeSetup | None = None):
+    """Opens Google's sign-in in this PC's browser and waits for it."""
+    if settings.server_mode:
+        raise HTTPException(400, "Connect YouTube on the PC that runs Shorts Studio.")
+    if body and body.client:
+        app = body.client.get("installed") or {}
+        if not isinstance(app, dict) or not app.get("client_id") or not app.get("client_secret"):
+            raise HTTPException(400, "That is not the right file. Download the JSON of a 'Desktop app' client from Google.")
+        path = _google_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"installed": app}), encoding="utf-8")
+    if not _google_file().is_file():
+        raise HTTPException(400, "Choose your Google file first.")
+    answer = _auto("youtube", timeout=660)
+    found = re.search(r"YouTube is connected: (.+)", answer)
+    return {"connected": True, "name": found.group(1).strip() if found else ""}
 
 
 class Key(BaseModel):

@@ -1672,7 +1672,7 @@ def check_auto_youtube():
             auto.menu(cfg)
         assert connect.call_count == 1, "menu option 7 connects YouTube"
         reason = auto._upload_problem(cfg, {}, RefreshError("invalid_grant"), {})
-        assert "choose 7" in reason, reason
+        assert "Settings" in reason, reason
     return "status shows connected / expired / offline; menu 7 and a failed sign-in are handled"
 
 
