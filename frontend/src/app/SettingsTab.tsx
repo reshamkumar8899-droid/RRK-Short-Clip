@@ -44,7 +44,7 @@ export default function SettingsTab({ home, act }: { home: Home | null; act: Act
         </div>
         {home?.youtube && !signing && <i className="state public"><Check size={13} /> Connected</i>}
         {home?.pc && !needsFile && (
-          <button className={home.youtube ? "link" : "app-btn"} disabled={signing} onClick={() => void connectYouTube()}>
+          <button className={home.youtube ? "link" : "app-btn primary"} disabled={signing} onClick={() => void connectYouTube()}>
             {signing ? <Loader2 className="spin" size={18} /> : home.youtube ? "Connect again" : "Connect YouTube"}
           </button>
         )}

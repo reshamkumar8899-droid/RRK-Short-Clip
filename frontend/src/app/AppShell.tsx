@@ -30,7 +30,7 @@ function takeSharedLink(): string {
 function Logo() {
   return (
     <span className="app-logo">
-      <img src="/icon.svg" alt="" width={32} height={32} />
+      <img src="/icon.svg" alt="" width={28} height={28} />
       <span>Shorts Studio</span>
     </span>
   );
@@ -69,7 +69,7 @@ function SignIn({ onDone }: { onDone: () => void }) {
     <main className="app-signin">
       <form onSubmit={submit}>
         <Logo />
-        <h1>Long videos in.<br />Shorts out.</h1>
+        <h1>Paste it. Clip it.<br /><span className="glow">Post it.</span></h1>
         {isNative() && (
           <label>
             Server address
@@ -157,21 +157,36 @@ export default function AppShell() {
     window.scrollTo(0, 0);
   };
 
+  // The one button that matters most right now.
+  const needsYouTube = Boolean(home && !home.youtube);
+  const lead = () => {
+    if (needsYouTube) return go("settings");
+    go("home");
+    setTimeout(() => document.getElementById("link")?.focus(), 50);
+  };
+
   return (
     <div className="app">
-      <nav className="app-nav" aria-label="Main">
-        <Logo />
-        {TABS.map(({ id, label, icon: Icon }) => (
-          <button key={id} className={tab === id ? "on" : ""} aria-current={tab === id ? "page" : undefined}
-            onClick={() => go(id)}>
-            <span className="icon">
-              <Icon size={21} strokeWidth={tab === id ? 2.3 : 1.8} />
-              {id === "home" && busy && <i className="dot" />}
-            </span>
-            {label}
+      <header className="app-top">
+        <div className="app-bar">
+          <Logo />
+          <nav className="app-nav" aria-label="Main">
+            {TABS.map(({ id, label, icon: Icon }) => (
+              <button key={id} className={tab === id ? "on" : ""} aria-current={tab === id ? "page" : undefined}
+                onClick={() => go(id)}>
+                <span className="icon">
+                  <Icon size={19} strokeWidth={tab === id ? 2.3 : 1.8} />
+                  {id === "home" && busy && <i className="dot" />}
+                </span>
+                {label}
+              </button>
+            ))}
+          </nav>
+          <button className="app-btn primary cta" onClick={lead}>
+            {needsYouTube ? "Connect YouTube" : "Make clips"}
           </button>
-        ))}
-      </nav>
+        </div>
+      </header>
       <main className="app-main">
         {offline && <p className="app-banner" role="status">{offline}</p>}
         {tab === "home" && (

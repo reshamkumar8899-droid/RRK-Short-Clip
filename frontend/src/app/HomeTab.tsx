@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, ArrowRight, Check, ClipboardPaste, Clock, Loader2, RotateCw, Upload } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, CircleCheck, ClipboardPaste, Clock, Loader2, RotateCw, Sparkles, Upload } from "lucide-react";
 import toast from "react-hot-toast";
 import { call, sendVideo, type Act, type Home, type QueueStatus } from "./api";
-import FilmStrip from "./FilmStrip";
 
 const STATUS: Record<QueueStatus, string> = {
   waiting: "Waiting", working: "Working", done: "Done", failed: "Failed", expired: "Skipped",
@@ -68,29 +67,40 @@ export default function HomeTab({ home, act, shared, clearShared, openClips, ope
 
   return (
     <>
-      <FilmStrip count={home?.counts.clips} />
-      <header className="app-head hero">
-        <h1>Turn a long video into Shorts</h1>
-        <p>Paste a link. The best moments come back as captioned clips for you to check.</p>
-      </header>
+      <section className="hero">
+        <p className="badge"><Sparkles size={14} /> Free, runs on your PC, uploads stay private</p>
+        <h1>Paste it. Clip it.<br /><span className="glow">Post it.</span></h1>
+        <p className="lead">
+          Have a long video? Shorts Studio finds the best moments, adds captions and sends them to YouTube
+          as <em>private Shorts</em> for you to check.
+        </p>
 
-      <form className="app-card create" onSubmit={add}>
-        <label htmlFor="link">Video link</label>
-        <div className="field">
-          <input id="link" value={url} onChange={(e) => setUrl(e.target.value)} inputMode="url" autoCapitalize="none"
-            autoCorrect="off" autoComplete="off" placeholder="https://youtube.com/watch?v=…" />
-          <button type="button" onClick={() => void paste()} aria-label="Paste a link"><ClipboardPaste size={19} /></button>
-        </div>
-        <button className="app-btn primary" disabled={adding || url.trim().length < 5}>
-          Make clips {adding ? <Loader2 className="spin" size={18} /> : <ArrowRight size={18} />}
-        </button>
-        <button type="button" className="app-btn" disabled={sent !== null} onClick={() => picker.current?.click()}>
-          <Upload size={18} /> {sent === null ? "Upload a video instead" : `Sending ${Math.round(sent * 100)}%`}
-          {sent !== null && <i className="fill" style={{ width: `${sent * 100}%` }} />}
-        </button>
-        <input ref={picker} type="file" accept="video/*,.mkv" hidden onChange={(e) => void send(e.target.files?.[0])} />
+        <form className="hero-form" onSubmit={add}>
+          <label htmlFor="link" className="sr-only">Video link</label>
+          <div className="field">
+            <input id="link" value={url} onChange={(e) => setUrl(e.target.value)} inputMode="url" autoCapitalize="none"
+              autoCorrect="off" autoComplete="off" placeholder="Paste a YouTube link" />
+            <button type="button" onClick={() => void paste()} aria-label="Paste a link"><ClipboardPaste size={19} /></button>
+          </div>
+          <div className="hero-buttons">
+            <button className="app-btn primary" disabled={adding || url.trim().length < 5}>
+              Make clips {adding ? <Loader2 className="spin" size={18} /> : <ArrowRight size={18} />}
+            </button>
+            <button type="button" className="app-btn ghost" disabled={sent !== null} onClick={() => picker.current?.click()}>
+              <Upload size={18} /> {sent === null ? "Upload a video" : `Sending ${Math.round(sent * 100)}%`}
+              {sent !== null && <i className="fill" style={{ width: `${sent * 100}%` }} />}
+            </button>
+          </div>
+          <input ref={picker} type="file" accept="video/*,.mkv" hidden onChange={(e) => void send(e.target.files?.[0])} />
+        </form>
+
+        <ul className="checks">
+          <li><CircleCheck size={15} /> Free to use</li>
+          <li><CircleCheck size={15} /> No account needed</li>
+          <li><CircleCheck size={15} /> You choose what goes public</li>
+        </ul>
         <p className="hint">Only use videos you own or have permission to clip.</p>
-      </form>
+      </section>
 
       {home && !home.youtube && (
         <button className="app-note" onClick={openSettings}>
