@@ -109,7 +109,7 @@ become public. The source is `frontend/src/app`, its API is `backend/routes/mobi
 
 | Device | How |
 |---|---|
-| Windows | double-click **`Start Shorts Studio.cmd`** or the desktop shortcut (no password; it only opens on this PC) |
+| Windows | double-click **`Start Shorts Studio.cmd`** or the desktop shortcut (no password on this PC) |
 | Android | install `release/RRK-Clips.apk`, then enter the server address and password |
 | iPhone | open the server address in Safari, then Share -> *Add to Home Screen* |
 
@@ -121,6 +121,32 @@ desktop Studio stays closed to the internet. In server mode the app also runs Au
 Rebuild the Android app: `npm run build && npx cap sync android` in `frontend/`, then
 `gradlew assembleRelease` in `frontend/android/` with JDK 21. The signing key is in
 `%USERPROFILE%/RRKClips-signing`. Keep a copy: without it, updates cannot replace the installed app.
+
+### Phone over a private link (Tailscale, free)
+
+The PC can stay the server. Install Tailscale on the PC and the phone with the same account, then:
+
+1. `backend/.env`: `DEMO_MODE=false`, `SECRET_KEY`, `ADMIN_PASSWORD_HASH` (bcrypt) and
+   `ACCESS_TOKEN_EXPIRE_MINUTES=43200`. The browser on the PC still signs in by itself.
+2. `tailscale serve --bg 8000` gives `https://<pc>.<tailnet>.ts.net`, reachable only by your own devices.
+   Type that address and the password into the phone app. `tailscale serve --https=443 off` stops it.
+
+Requests that come through a proxy carry forwarding headers (`X-Forwarded-For`, `Tailscale-User-*`), so
+they never count as "this PC": they need the password, and the PC-only `/api/studio` pages refuse them
+(`backend/routes/local_access.py`).
+
+## Tools in the app
+
+| Tool | Where | What it does | Code |
+|---|---|---|---|
+| Heat graph | Create -> **Pick the moments** | Scores every few seconds of a long video or stream from YouTube's most-replayed graph, live chat, timestamped comments, loudness and reactions, then lists the moments hottest first. Tick some and make them in one go. | `pipeline/heat.py`, `backend/routes/moments.py`, `HeatGraph.tsx` |
+| Clip editor | Clip -> **Edit clip** | One-tap looks, trim, layout (full, split with facecam, card, bubble, fit), caption style and place, hook, frame, emoji stickers and sounds. Exports a new clip. | `pipeline/editor.py`, `backend/routes/editor.py`, `ClipEditor.tsx` |
+| Cover maker | Clip -> **Make cover** | 10 headline styles over any frame of the clip, with emoji. The saved cover is used when the clip is uploaded; custom covers need a verified channel (youtube.com/verify). | `pipeline/cover.py`, `backend/routes/cover.py`, `CoverMaker.tsx` |
+| Before you post | Clip screen | Length, shape, title, hashtags, permission from the creator (saved per channel), credit line, a guess at music, something of your own, cover. "Fix first" items also block **Make public** on the server. | `pipeline/precheck.py`, `backend/routes/precheck.py`, `PostCheck.tsx` |
+| Free up space | Settings -> **Free up space**, or Clips | Shows what the downloads, clips and temporary files take, and deletes what you pick. Refuses while a job runs and keeps files touched in the last 30 minutes, transcripts and scans. | `pipeline/cleanup.py`, `backend/routes/storage.py`, `StoragePanel.tsx` |
+
+Permissions you give in **Before you post** are kept in `work/permissions.json`; measured sound levels
+in `work/precheck-sound.json`; covers in `work/covers/`.
 
 ## Automatic mode
 
@@ -570,6 +596,13 @@ The knobs worth touching:
 | `pipeline/clip.py` | clipping mode: probe, loudness scan, chunked transcription + cache, LLM moment picking and scoring, sentence snapping, hook, reframing |
 | `pipeline/upload.py` | YouTube resumable upload |
 | `pipeline/state.py` | `state.json` ledger so batch mode never repeats a topic |
+| `pipeline/auto.py` | Autopilot: channels, live streams, links and uploads as private |
+| `pipeline/heat.py` | heat graph and moments |
+| `pipeline/editor.py`, `pipeline/cover.py` | clip editor and cover maker |
+| `pipeline/precheck.py`, `pipeline/upload_guards.py` | before-you-post check and upload blockers |
+| `pipeline/cleanup.py` | free up space |
+| `backend/` | FastAPI server for the app (`/api/app/...`) and the desktop Studio (`/api/studio/...`) |
+| `frontend/src/app` | the app (React); `frontend/dist` is the built copy the server shows |
 
 Intermediate files go to `work/<run>/` and are deleted after a successful render. The one exception is
 `work/cache/`: clip transcripts live there on purpose, so a re-run never transcribes the same video
